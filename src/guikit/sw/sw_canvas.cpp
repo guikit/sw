@@ -1,0 +1,854 @@
+#include "guikit/sw.hpp"
+#include "guikit/sw/sw_internal.hpp"
+
+#include "guikit/backend/text_compositor.hpp"
+#include "guikit/backend/vector_backend.hpp"
+#include "guikit/core/assets.hpp"
+#include "guikit/graphics/draw_list.hpp"
+#include "keel/fs.h"
+
+namespace guikit::sw {
+
+namespace {
+
+[[nodiscard]] inline keel::u32 BilinearSample(
+    const keel::u32* src,
+    keel::u32 srcW,
+    keel::u32 srcH,
+    keel::u32 srcStride,
+    keel::f32 u,
+    keel::f32 v
+) noexcept {
+    const keel::f32 fx = keel::clamp(u * keel::as<keel::f32>(srcW) - 0.5f, 0.0f, keel::as<keel::f32>(srcW - 1u));
+    const keel::f32 fy = keel::clamp(v * keel::as<keel::f32>(srcH) - 0.5f, 0.0f, keel::as<keel::f32>(srcH - 1u));
+    const keel::u32 x0 = keel::as<keel::u32>(keel::floor_i32(fx));
+    const keel::u32 y0 = keel::as<keel::u32>(keel::floor_i32(fy));
+    const keel::u32 x1 = keel::min(x0 + 1u, srcW - 1u);
+    const keel::u32 y1 = keel::min(y0 + 1u, srcH - 1u);
+    const keel::f32 tx = fx - keel::as<keel::f32>(x0);
+    const keel::f32 ty = fy - keel::as<keel::f32>(y0);
+
+    const keel::u32 p00 = src[keel::as<keel::usize>(y0) * srcStride + x0];
+    const keel::u32 p10 = src[keel::as<keel::usize>(y0) * srcStride + x1];
+    const keel::u32 p01 = src[keel::as<keel::usize>(y1) * srcStride + x0];
+    const keel::u32 p11 = src[keel::as<keel::usize>(y1) * srcStride + x1];
+
+    const keel::f32 w00 = (1.0f - tx) * (1.0f - ty);
+    const keel::f32 w10 = tx * (1.0f - ty);
+    const keel::f32 w01 = (1.0f - tx) * ty;
+    const keel::f32 w11 = tx * ty;
+
+    auto lerpCh = [&](keel::u32 shift) noexcept -> keel::u32 {
+        const keel::f32 c =
+            w00 * keel::as<keel::f32>((p00 >> shift) & 0xFFu) +
+            w10 * keel::as<keel::f32>((p10 >> shift) & 0xFFu) +
+            w01 * keel::as<keel::f32>((p01 >> shift) & 0xFFu) +
+            w11 * keel::as<keel::f32>((p11 >> shift) & 0xFFu);
+        return keel::as<keel::u32>(keel::clamp(keel::round_i32(c), 0, 255));
+    };
+    return detail::PackAbgrPremul(lerpCh(0u), lerpCh(8u), lerpCh(16u), lerpCh(24u));
+}
+
+[[nodiscard]] bool LoadBytesFromAssetsOrFs(keel::StringRef path, keel::Array<keel::u8>& outBytes) {
+    if (const auto asset = Assets::Find(path); asset && !asset->Empty()) {
+        outBytes.clear();
+        outBytes.append(asset->Bytes());
+        return true;
+    }
+    auto res = keel::fs_read_file(path);
+    if (res.is_ok() && !res.value().empty()) {
+        outBytes = keel::move(res.value());
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+void SwCanvas::Impl::BlitPremulImage(
+    const keel::u32* srcPixels,
+    keel::u32 srcW,
+    keel::u32 srcH,
+    keel::u32 srcStride,
+    Rect destPx,
+    keel::f32 cornerRadiusPx,
+    bool isMask,
+    Color tint,
+    keel::u8 opacity,
+    bool srcAlreadyPremul
+) {
+    if (!HasTarget() || !srcPixels || srcW == 0u || srcH == 0u || destPx.w <= 0.0f || destPx.h <= 0.0f) {
+        return;
+    }
+    const auto& clip = ActiveClipRef();
+    const keel::i32 x0 = keel::max(clip.scissor.x0, keel::floor_i32(destPx.x));
+    const keel::i32 y0 = keel::max(clip.scissor.y0, keel::floor_i32(destPx.y));
+    const keel::i32 x1 = keel::min(clip.scissor.x1, keel::ceil_i32(destPx.Right()));
+    const keel::i32 y1 = keel::min(clip.scissor.y1, keel::ceil_i32(destPx.Bottom()));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const keel::f32 r = keel::clamp(cornerRadiusPx, 0.0f, keel::min(destPx.w, destPx.h) * 0.5f);
+    const bool hasCorner = r > 0.25f;
+    const keel::f32 cx = destPx.x + destPx.w * 0.5f;
+    const keel::f32 cy = destPx.y + destPx.h * 0.5f;
+    const keel::f32 hx = destPx.w * 0.5f;
+    const keel::f32 hy = destPx.h * 0.5f;
+    const keel::f32 invW = 1.0f / destPx.w;
+    const keel::f32 invH = 1.0f / destPx.h;
+    const bool exact1to1 = (keel::abs(destPx.w - keel::as<keel::f32>(srcW)) < 0.05f &&
+                            keel::abs(destPx.h - keel::as<keel::f32>(srcH)) < 0.05f &&
+                            keel::abs(destPx.x - keel::round(destPx.x)) < 0.05f &&
+                            keel::abs(destPx.y - keel::round(destPx.y)) < 0.05f);
+    const keel::i32 baseDstX = keel::round_i32(destPx.x);
+    const keel::i32 baseDstY = keel::round_i32(destPx.y);
+    const keel::u32 tintPremul = detail::PremultiplyColor(tint);
+
+    // Fast path for opaque 1:1 unrounded premultiplied blits (e.g. cached retained layers)
+    if (exact1to1 && srcAlreadyPremul && !isMask && !hasCorner && opacity == 255u) {
+        const keel::i32 bx0 = keel::max(x0, baseDstX);
+        const keel::i32 bx1 = keel::min(x1, baseDstX + keel::as<keel::i32>(srcW));
+        if (bx0 < bx1) {
+            for (keel::i32 y = y0; y < y1; ++y) {
+                const keel::i32 sy = y - baseDstY;
+                if (sy < 0 || sy >= keel::as<keel::i32>(srcH)) continue;
+                keel::u32* dstRow = target + keel::as<keel::usize>(y) * stride;
+                const keel::u32* srcRow = srcPixels + keel::as<keel::usize>(sy) * srcStride;
+                clip.BlitSpan(dstRow, srcRow + (bx0 - baseDstX), bx0, bx1, y);
+            }
+        }
+        return;
+    }
+
+    for (keel::i32 y = y0; y < y1; ++y) {
+        const keel::f32 py = keel::as<keel::f32>(y) + 0.5f;
+        const keel::f32 v = (py - destPx.y) * invH;
+        keel::u32* dstRow = target + keel::as<keel::usize>(y) * stride;
+        for (keel::i32 x = x0; x < x1; ++x) {
+            const keel::f32 px = keel::as<keel::f32>(x) + 0.5f;
+            keel::u32 cov = 255u;
+            if (hasCorner) {
+                const keel::f32 d = detail::SdRoundedBox(px - cx, py - cy, hx, hy, r);
+                cov = detail::CoverageFromSdf(d);
+                if (cov == 0u) continue;
+            }
+
+            keel::u32 sample = 0u;
+            if (exact1to1) {
+                const keel::i32 sx = keel::clamp(x - baseDstX, 0, keel::as<keel::i32>(srcW) - 1);
+                const keel::i32 sy = keel::clamp(y - baseDstY, 0, keel::as<keel::i32>(srcH) - 1);
+                sample = srcPixels[keel::as<keel::usize>(sy) * srcStride + sx];
+            } else {
+                const keel::f32 u = (px - destPx.x) * invW;
+                sample = BilinearSample(srcPixels, srcW, srcH, srcStride, u, v);
+            }
+
+            if (isMask) {
+                const keel::u32 maskA = (sample >> 24u) & 0xFFu;
+                const keel::u32 effCov = detail::Div255(maskA * cov);
+                if (effCov > 0u) {
+                    clip.BlendPixel(dstRow + x, x, y, tintPremul, effCov);
+                }
+            } else {
+                keel::u32 srcPremul = sample;
+                if (!srcAlreadyPremul) {
+                    const Color c(
+                        keel::as<keel::u8>(sample & 0xFFu),
+                        keel::as<keel::u8>((sample >> 8u) & 0xFFu),
+                        keel::as<keel::u8>((sample >> 16u) & 0xFFu),
+                        keel::as<keel::u8>((sample >> 24u) & 0xFFu)
+                    );
+                    srcPremul = detail::PremultiplyColor(c);
+                }
+                if (opacity < 255u) {
+                    cov = detail::Div255(cov * opacity);
+                }
+                if ((srcPremul >> 24u) > 0u && cov > 0u) {
+                    clip.BlendPixel(dstRow + x, x, y, srcPremul, cov);
+                }
+            }
+        }
+    }
+}
+
+SwCanvas::SwCanvas(bool loadDefaultFonts)
+    : m_impl(keel::make_unique<Impl>()) {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (loadDefaultFonts && m_impl->textEngine.IsAvailable()) {
+        keel::discard(m_impl->textEngine.LoadDefaultEmbeddedFonts());
+    }
+#else
+    keel::unused(loadDefaultFonts);
+#endif
+}
+
+SwCanvas::~SwCanvas() = default;
+SwCanvas::SwCanvas(SwCanvas&&) noexcept = default;
+SwCanvas& SwCanvas::operator=(SwCanvas&&) noexcept = default;
+
+void SwCanvas::SetTarget(keel::u32* buffer, keel::u32 width, keel::u32 height, keel::u32 stride) {
+    if (!m_impl) return;
+    m_impl->target = buffer;
+    m_impl->width = width;
+    m_impl->height = height;
+    m_impl->stride = (stride >= width) ? stride : width;
+    m_impl->ResetRootClip();
+}
+
+bool SwCanvas::CaptureRegion(Rect rect, keel::Array<keel::u32>& outPixels, keel::u32& outW, keel::u32& outH) {
+    outW = 0u;
+    outH = 0u;
+    if (!m_impl || !m_impl->HasTarget() || rect.w <= 0.0f || rect.h <= 0.0f) return false;
+    const Rect pr = m_impl->ToPxRect(rect);
+    const keel::i32 x0 = keel::max(0, keel::floor_i32(pr.x));
+    const keel::i32 y0 = keel::max(0, keel::floor_i32(pr.y));
+    const keel::i32 x1 = keel::min(keel::as<keel::i32>(m_impl->width), keel::ceil_i32(pr.Right()));
+    const keel::i32 y1 = keel::min(keel::as<keel::i32>(m_impl->height), keel::ceil_i32(pr.Bottom()));
+    if (x0 >= x1 || y0 >= y1) return false;
+
+    outW = keel::as<keel::u32>(x1 - x0);
+    outH = keel::as<keel::u32>(y1 - y0);
+    outPixels.resize(keel::as<keel::usize>(outW) * outH);
+    for (keel::u32 row = 0u; row < outH; ++row) {
+        const keel::u32* src = m_impl->target + keel::as<keel::usize>(y0 + keel::as<keel::i32>(row)) * m_impl->stride + x0;
+        keel::mem_copy(outPixels.data() + keel::as<keel::usize>(row) * outW, src, keel::as<keel::usize>(outW) * sizeof(keel::u32));
+    }
+    return true;
+}
+
+bool SwCanvas::RestoreRegion(Rect rect, PixelRef pixels) {
+    if (!m_impl || !m_impl->HasTarget() || pixels.Empty()) return false;
+    const Rect pr = m_impl->ToPxRect(rect);
+    const keel::i32 x0 = keel::max(0, keel::floor_i32(pr.x));
+    const keel::i32 y0 = keel::max(0, keel::floor_i32(pr.y));
+    const keel::i32 copyW = keel::min(keel::as<keel::i32>(pixels.Width()), keel::as<keel::i32>(m_impl->width) - x0);
+    const keel::i32 copyH = keel::min(keel::as<keel::i32>(pixels.Height()), keel::as<keel::i32>(m_impl->height) - y0);
+    if (copyW <= 0 || copyH <= 0) return false;
+
+    for (keel::i32 row = 0; row < copyH; ++row) {
+        const auto srcRow = pixels.Row(keel::as<keel::u32>(row));
+        keel::u32* dst = m_impl->target + keel::as<keel::usize>(y0 + row) * m_impl->stride + x0;
+        keel::mem_copy(dst, srcRow.data(), keel::as<keel::usize>(copyW) * sizeof(keel::u32));
+    }
+    return true;
+}
+
+void SwCanvas::SetGpuShadersEnabled(bool enabled) noexcept {
+    if (m_impl) m_impl->gpuShadersEnabled = enabled;
+}
+
+bool SwCanvas::SupportsGpuShaders() const noexcept {
+    return m_impl && m_impl->gpuShadersEnabled;
+}
+
+bool SwCanvas::HasActiveGpuPasses() const noexcept {
+    return m_impl && m_impl->hasActiveGpuPasses;
+}
+
+bool SwCanvas::DrawGpuShaderPass(const GpuShaderPassDesc& pass, bool punchHole) {
+    keel::unused(punchHole);
+    if (!m_impl || !m_impl->HasTarget() || !m_impl->gpuShadersEnabled) return false;
+    if (pass.dataField.empty() || pass.plotRect.w <= 0.0f || pass.plotRect.h <= 0.0f) return false;
+    if (pass.lutAbgr256.size() < 256u) return false;
+
+    // Specialized polar radar/sonar shaders fall back to SonarView's own crisp CPU rasterizer
+    if (pass.shader.shaderId == "guikit.sonar.v1") {
+        return false;
+    }
+
+    const keel::u32 texH = keel::as<keel::u32>(pass.dataField.extent(0));
+    const keel::u32 texW = keel::as<keel::u32>(pass.dataField.extent(1));
+    if (texW == 0u || texH == 0u) return false;
+
+    const Rect plotPx = m_impl->ToPxRect(pass.plotRect);
+    const auto& clip = m_impl->ActiveClipRef();
+    const keel::i32 x0 = keel::max(clip.scissor.x0, keel::floor_i32(plotPx.x));
+    const keel::i32 y0 = keel::max(clip.scissor.y0, keel::floor_i32(plotPx.y));
+    const keel::i32 x1 = keel::min(clip.scissor.x1, keel::ceil_i32(plotPx.Right()));
+    const keel::i32 y1 = keel::min(clip.scissor.y1, keel::ceil_i32(plotPx.Bottom()));
+    if (x0 >= x1 || y0 >= y1) return true;
+
+    const bool isWaterfall = (pass.shader.shaderId == "guikit.waterfall.v1");
+    const bool isSpectrogram = (pass.shader.shaderId == "guikit.spectrogram.v1");
+    const keel::f32* field = pass.dataField.data();
+    const keel::u32* lut = pass.lutAbgr256.data();
+
+    const keel::f32 valMin = (isWaterfall || isSpectrogram) ? pass.params[0].x : pass.dataNormOffset;
+    const keel::f32 valMax = (isWaterfall || isSpectrogram) ? pass.params[0].y : (pass.dataNormOffset + pass.dataNormScale);
+    const keel::f32 invSpan = 1.0f / keel::max(1e-5f, valMax - valMin);
+    const keel::f32 xMinNorm = (isWaterfall && pass.params[0].w > pass.params[0].z) ? pass.params[0].z : 0.0f;
+    const keel::f32 xMaxNorm = (isWaterfall && pass.params[0].w > pass.params[0].z) ? pass.params[0].w : 1.0f;
+    const bool invertTime = isWaterfall && (pass.params[2].z > 0.5f);
+    const keel::u32 headRow = pass.headRow % texH;
+    const keel::u32 bgPremul = detail::PremultiplyColor(pass.bgColor);
+    const keel::f32 invPlotW = 1.0f / plotPx.w;
+    const keel::f32 invPlotH = 1.0f / plotPx.h;
+
+    for (keel::i32 y = y0; y < y1; ++y) {
+        const keel::f32 v = keel::clamp(((keel::as<keel::f32>(y) + 0.5f) - plotPx.y) * invPlotH, 0.0f, 1.0f);
+        keel::u32 rowIdx = 0u;
+        if (isWaterfall) {
+            const keel::f32 ageF = invertTime ? (1.0f - v) : v;
+            const keel::u32 age = keel::min(texH - 1u, keel::as<keel::u32>(keel::floor_i32(ageF * keel::as<keel::f32>(texH))));
+            rowIdx = (headRow + texH - age) % texH;
+        } else if (isSpectrogram) {
+            rowIdx = keel::min(texH - 1u, keel::as<keel::u32>(keel::floor_i32((1.0f - v) * keel::as<keel::f32>(texH))));
+        } else {
+            rowIdx = keel::min(texH - 1u, keel::as<keel::u32>(keel::floor_i32(v * keel::as<keel::f32>(texH))));
+        }
+
+        const keel::f32* srcRow = field + keel::as<keel::usize>(rowIdx) * texW;
+        keel::u32* dstRow = m_impl->target + keel::as<keel::usize>(y) * m_impl->stride;
+        for (keel::i32 x = x0; x < x1; ++x) {
+            const keel::f32 uRaw = keel::clamp(((keel::as<keel::f32>(x) + 0.5f) - plotPx.x) * invPlotW, 0.0f, 1.0f);
+            const keel::f32 u = xMinNorm + uRaw * (xMaxNorm - xMinNorm);
+            const keel::u32 colIdx = keel::min(texW - 1u, keel::as<keel::u32>(keel::floor_i32(u * keel::as<keel::f32>(texW))));
+            const keel::f32 val = srcRow[colIdx];
+            const keel::f32 norm = (val - valMin) * invSpan;
+            keel::u32 outPx = bgPremul;
+            if (norm > 0.0f || val > valMin) {
+                const keel::u32 lutIdx = keel::as<keel::u32>(keel::clamp(keel::round_i32(norm * 255.0f), 0, 255));
+                outPx = lut[lutIdx] | 0xFF000000u;
+            }
+            clip.BlendPixel(dstRow + x, x, y, outPx, 255u);
+        }
+    }
+
+    m_impl->hasActiveGpuPasses = true;
+    return true;
+}
+
+bool SwCanvas::IsCachedLayerValid(
+    keel::u64 layerKey,
+    keel::u64 stateHash,
+    Vec2 logicalSize,
+    keel::f32 scale
+) const noexcept {
+    if (!m_impl || logicalSize.x <= 0.0f || logicalSize.y <= 0.0f || scale <= 0.0f) return false;
+    const keel::u32 wPx = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.x * scale)));
+    const keel::u32 hPx = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.y * scale)));
+    for (keel::usize i = 0u; i < m_impl->layerCache.size(); ++i) {
+        const auto& e = m_impl->layerCache[i];
+        if (e.layerKey == layerKey && e.stateHash == stateHash &&
+            e.widthPx == wPx && e.heightPx == hPx && keel::abs(e.scale - scale) < 0.001f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SwCanvas::DrawCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Rect destRect) {
+    if (!m_impl || !m_impl->HasTarget() || destRect.w <= 0.0f || destRect.h <= 0.0f) return false;
+    const keel::f32 scale = m_impl->EffScale();
+    const keel::u32 wPx = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(destRect.w * scale)));
+    const keel::u32 hPx = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(destRect.h * scale)));
+    for (keel::usize i = 0u; i < m_impl->layerCache.size(); ++i) {
+        auto& e = m_impl->layerCache[i];
+        if (e.layerKey == layerKey && e.stateHash == stateHash &&
+            e.widthPx == wPx && e.heightPx == hPx && !e.pixels.empty()) {
+            e.lastUsedFrame = m_impl->frameCounter;
+            const Rect rawPx = m_impl->ToPxRect(destRect);
+            const Rect snappedPx(
+                keel::as<keel::f32>(keel::round_i32(rawPx.x)),
+                keel::as<keel::f32>(keel::round_i32(rawPx.y)),
+                keel::as<keel::f32>(e.widthPx),
+                keel::as<keel::f32>(e.heightPx)
+            );
+            m_impl->BlitPremulImage(
+                e.pixels.data(), e.widthPx, e.heightPx, e.widthPx,
+                snappedPx, 0.0f, false, Color(255, 255, 255, 255), 255u, true
+            );
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SwCanvas::BakeCachedLayer(
+    keel::u64 layerKey,
+    keel::u64 stateHash,
+    Vec2 logicalSize,
+    const DrawList& localCommands
+) {
+    if (!m_impl || logicalSize.x <= 0.0f || logicalSize.y <= 0.0f) return false;
+    const keel::f32 scale = m_impl->EffScale();
+    const keel::u32 wPx = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.x * scale)));
+    const keel::u32 hPx = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.y * scale)));
+    const keel::usize bytes = keel::as<keel::usize>(wPx) * hPx * sizeof(keel::u32);
+    if (bytes == 0u || bytes > Impl::kMaxCachedLayerBytes) return false;
+
+    InvalidateCachedLayer(layerKey);
+    while (m_impl->layerCache.size() >= Impl::kMaxCachedLayers ||
+           (m_impl->layerCacheBytes + bytes > Impl::kMaxCachedLayerBytes && !m_impl->layerCache.empty())) {
+        keel::usize oldestIdx = 0u;
+        for (keel::usize i = 1u; i < m_impl->layerCache.size(); ++i) {
+            if (m_impl->layerCache[i].lastUsedFrame < m_impl->layerCache[oldestIdx].lastUsedFrame) {
+                oldestIdx = i;
+            }
+        }
+        const keel::usize dropBytes = m_impl->layerCache[oldestIdx].pixels.size() * sizeof(keel::u32);
+        m_impl->layerCacheBytes = (m_impl->layerCacheBytes >= dropBytes) ? (m_impl->layerCacheBytes - dropBytes) : 0u;
+        m_impl->layerCache.erase(oldestIdx);
+    }
+
+    CachedLayerEntry entry{};
+    entry.layerKey = layerKey;
+    entry.stateHash = stateHash;
+    entry.widthPx = wPx;
+    entry.heightPx = hPx;
+    entry.scale = scale;
+    entry.lastUsedFrame = m_impl->frameCounter;
+    entry.pixels.resize(keel::as<keel::usize>(wPx) * hPx, 0u);
+
+    // Redirect target state temporarily while preserving caller's clip/transform stacks
+    keel::u32* savedTarget = m_impl->target;
+    const keel::u32 savedW = m_impl->width;
+    const keel::u32 savedH = m_impl->height;
+    const keel::u32 savedStride = m_impl->stride;
+    const keel::f32 savedScale = m_impl->baseScale;
+    auto savedTransforms = keel::move(m_impl->transformStack);
+    auto savedClips = keel::move(m_impl->clipStack);
+
+    m_impl->target = entry.pixels.data();
+    m_impl->width = wPx;
+    m_impl->height = hPx;
+    m_impl->stride = wPx;
+    m_impl->baseScale = scale;
+    m_impl->transformStack.clear();
+    m_impl->ResetRootClip();
+
+    Submit(localCommands);
+
+    m_impl->target = savedTarget;
+    m_impl->width = savedW;
+    m_impl->height = savedH;
+    m_impl->stride = savedStride;
+    m_impl->baseScale = savedScale;
+    m_impl->transformStack = keel::move(savedTransforms);
+    m_impl->clipStack = keel::move(savedClips);
+
+    m_impl->layerCacheBytes += bytes;
+    m_impl->layerCache.push_back(keel::move(entry));
+    return true;
+}
+
+void SwCanvas::InvalidateCachedLayer(keel::u64 layerKey) noexcept {
+    if (!m_impl) return;
+    for (keel::usize i = 0u; i < m_impl->layerCache.size(); ++i) {
+        if (m_impl->layerCache[i].layerKey == layerKey) {
+            const keel::usize dropBytes = m_impl->layerCache[i].pixels.size() * sizeof(keel::u32);
+            m_impl->layerCacheBytes = (m_impl->layerCacheBytes >= dropBytes) ? (m_impl->layerCacheBytes - dropBytes) : 0u;
+            m_impl->layerCache.erase(i);
+            return;
+        }
+    }
+}
+
+bool SwCanvas::LoadFontFile(keel::StringRef path, FontStyle style) {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (!m_impl || !m_impl->textEngine.IsAvailable()) return false;
+    keel::Array<keel::u8> bytes;
+    if (!LoadBytesFromAssetsOrFs(path, bytes)) return false;
+    return m_impl->textEngine.LoadFontMemory(bytes.as_ref(), style, true);
+#else
+    keel::unused(path, style);
+    return false;
+#endif
+}
+
+bool SwCanvas::LoadFontMemory(
+    keel::StringRef name,
+    keel::ArrayRef<keel::u8> data,
+    FontStyle style,
+    keel::StringRef mimeType
+) {
+    keel::unused(name, mimeType);
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (!m_impl || !m_impl->textEngine.IsAvailable()) return false;
+    return m_impl->textEngine.LoadFontMemory(data, style, true);
+#else
+    keel::unused(data, style);
+    return false;
+#endif
+}
+
+bool SwCanvas::AddFallbackFontMemory(keel::ArrayRef<keel::u8> data, bool copyData) {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (!m_impl || !m_impl->textEngine.IsAvailable()) return false;
+    return m_impl->textEngine.AddFallbackFontMemory(data, copyData);
+#else
+    keel::unused(data, copyData);
+    return false;
+#endif
+}
+
+void SwCanvas::ClearFallbackFonts() noexcept {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (m_impl) m_impl->textEngine.ClearFallbackFonts();
+#endif
+}
+
+void SwCanvas::Begin(keel::u32 width, keel::u32 height, keel::f32 scale) {
+    if (!m_impl) return;
+    if (m_impl->width == 0u || m_impl->height == 0u) {
+        m_impl->width = width;
+        m_impl->height = height;
+        m_impl->stride = width;
+    }
+    m_impl->baseScale = (scale > 0.01f) ? scale : 1.0f;
+    m_impl->transformStack.clear();
+    m_impl->ResetRootClip();
+    m_impl->hasActiveGpuPasses = false;
+    ++m_impl->frameCounter;
+}
+
+void SwCanvas::End() {
+    // Immediate CPU rasterization commits directly into target buffer.
+}
+
+keel::f32 SwCanvas::GetScale() const noexcept {
+    return m_impl ? m_impl->EffScale() : 1.0f;
+}
+
+Transform2D SwCanvas::GetPixelTransform() const noexcept {
+    return m_impl ? m_impl->ActiveTransform() : Transform2D{};
+}
+
+void SwCanvas::SetScale(keel::f32 scale) {
+    if (!m_impl) return;
+    const keel::f32 safe = (scale > 0.01f) ? scale : 1.0f;
+    if (m_impl->transformStack.empty()) {
+        m_impl->baseScale = safe;
+    } else {
+        m_impl->transformStack.back().scale = safe;
+    }
+}
+
+void SwCanvas::PushTransform(const Transform2D& transform) {
+    if (!m_impl) return;
+    const Transform2D parent = m_impl->ActiveTransform();
+    m_impl->transformStack.push_back(parent.Then(transform));
+}
+
+void SwCanvas::PopTransform() {
+    if (!m_impl || m_impl->transformStack.empty()) return;
+    m_impl->transformStack.pop_back();
+}
+
+keel::StringRef SwCanvas::GetBackendName() const noexcept {
+    return "GuiKit SwCanvas (Pure C++20 Software)";
+}
+
+void SwCanvas::PushClip(Rect clipRect) {
+    if (!m_impl) return;
+    m_impl->EnsureRootClip();
+    const Rect pr = m_impl->ToPxRect(clipRect);
+    detail::ClipState next = m_impl->clipStack.back().Clone();
+    const detail::ScissorRect add{
+        keel::floor_i32(pr.x),
+        keel::floor_i32(pr.y),
+        keel::ceil_i32(pr.Right()),
+        keel::ceil_i32(pr.Bottom())
+    };
+    next.scissor = next.scissor.Intersect(add);
+    m_impl->clipStack.push_back(keel::move(next));
+}
+
+void SwCanvas::PushRoundedClip(Rect clipRect, keel::f32 cornerRadius) {
+    if (!m_impl) return;
+    m_impl->EnsureRootClip();
+    const Rect pr = m_impl->ToPxRect(clipRect);
+    const keel::f32 eff = m_impl->EffScale();
+    const keel::f32 rPx = keel::clamp(cornerRadius * eff, 0.0f, keel::min(pr.w, pr.h) * 0.5f);
+    detail::ClipState next = m_impl->clipStack.back().Clone();
+    const detail::ScissorRect add{
+        keel::floor_i32(pr.x),
+        keel::floor_i32(pr.y),
+        keel::ceil_i32(pr.Right()),
+        keel::ceil_i32(pr.Bottom())
+    };
+    next.scissor = next.scissor.Intersect(add);
+    if (rPx > 0.25f) {
+        next.roundedMasks.push_back(detail::RoundedClipMask{
+            pr.x + pr.w * 0.5f,
+            pr.y + pr.h * 0.5f,
+            pr.w * 0.5f,
+            pr.h * 0.5f,
+            rPx
+        });
+    }
+    m_impl->clipStack.push_back(keel::move(next));
+}
+
+void SwCanvas::PopClip() {
+    if (!m_impl || m_impl->clipStack.size() <= 1u) return;
+    m_impl->clipStack.pop_back();
+}
+
+Vec2 SwCanvas::MeasureText(keel::StringRef text, keel::f32 fontSize) {
+    return MeasureTextStyled(text, fontSize, FontStyle::Regular);
+}
+
+Vec2 SwCanvas::MeasureTextStyled(keel::StringRef text, keel::f32 fontSize, FontStyle style) {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (!m_impl || !m_impl->textEngine.IsAvailable() || text.empty() || fontSize <= 0.0f) {
+        return {0.0f, fontSize * 1.25f};
+    }
+    const keel::f32 eff = m_impl->EffScale();
+    const Vec2 px = m_impl->textEngine.MeasureText(text, fontSize * eff, style, m_impl->textSettings.hinting);
+    return Vec2(px.x / eff, px.y / eff);
+#else
+    keel::unused(style);
+    return Vec2(keel::as<keel::f32>(text.size()) * fontSize * 0.55f, fontSize * 1.25f);
+#endif
+}
+
+keel::f32 SwCanvas::GetLineHeight(keel::f32 fontSize) {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (m_impl && m_impl->textEngine.IsAvailable() && fontSize > 0.0f) {
+        const keel::f32 eff = m_impl->EffScale();
+        TextEngine::FontMetrics fm{};
+        if (m_impl->textEngine.GetFontMetrics(fontSize * eff, FontStyle::Regular, m_impl->textSettings.hinting, fm)) {
+            return fm.lineHeightPx / eff;
+        }
+    }
+#endif
+    return fontSize * 1.25f;
+}
+
+void SwCanvas::DrawText(keel::StringRef text, Vec2 pos, keel::f32 fontSize, Color color) {
+    DrawTextStyled(text, pos, fontSize, color, FontStyle::Regular, 0.0f);
+}
+
+void SwCanvas::DrawTextStyled(
+    keel::StringRef text,
+    Vec2 pos,
+    keel::f32 fontSize,
+    Color color,
+    FontStyle style,
+    keel::f32 angleDeg
+) {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (!m_impl || !m_impl->HasTarget() || !m_impl->textEngine.IsAvailable() ||
+        text.empty() || color.a == 0u || fontSize <= 0.0f) {
+        return;
+    }
+    const keel::f32 eff = m_impl->EffScale();
+    const Vec2 pxPos = m_impl->ToPx(pos);
+    const keel::f32 scaledSize = fontSize * eff;
+    const auto& clip = m_impl->ActiveClipRef();
+    const Rect clipPx = clip.scissor.ToRect();
+    if (clipPx.w <= 0.0f || clipPx.h <= 0.0f) return;
+
+    if (keel::abs(angleDeg) < 0.05f && !clip.HasRoundedClip()) {
+        keel::discard(m_impl->textEngine.DrawText(
+            m_impl->target, m_impl->width, m_impl->height, m_impl->stride,
+            text, pxPos.x, pxPos.y, scaledSize, color, style, clipPx, m_impl->textSettings, eff
+        ));
+        return;
+    }
+
+    // Offscreen local patch for rounded clips or rotated text
+    const Vec2 szPx = m_impl->textEngine.MeasureText(text, scaledSize, style, m_impl->textSettings.hinting);
+    const keel::u32 pw = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(szPx.x) + 4));
+    const keel::u32 ph = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(szPx.y) + 4));
+    m_impl->textPatch.resize(keel::as<keel::usize>(pw) * ph);
+    keel::mem_zero(m_impl->textPatch.data(), m_impl->textPatch.size() * sizeof(keel::u32));
+
+    TextRenderSettings patchSettings = m_impl->textSettings;
+    patchSettings.smoothing = FontSmoothing::Grayscale;
+    keel::discard(m_impl->textEngine.DrawText(
+        m_impl->textPatch.data(), pw, ph, pw,
+        text, 1.0f, 1.0f, scaledSize, color, style,
+        Rect(0.0f, 0.0f, keel::as<keel::f32>(pw), keel::as<keel::f32>(ph)), patchSettings, eff
+    ));
+
+    if (keel::abs(angleDeg) < 0.05f) {
+        m_impl->BlitPremulImage(
+            m_impl->textPatch.data(), pw, ph, pw,
+            Rect(pxPos.x - 1.0f, pxPos.y - 1.0f, keel::as<keel::f32>(pw), keel::as<keel::f32>(ph)),
+            0.0f, false, color, 255u, true
+        );
+        return;
+    }
+
+    const keel::f32 rad = angleDeg * (keel::kPiF / 180.0f);
+    const keel::f32 c = keel::cos(rad);
+    const keel::f32 s = keel::sin(rad);
+    const keel::f32 wF = keel::as<keel::f32>(pw);
+    const keel::f32 hF = keel::as<keel::f32>(ph);
+    const keel::f32 cornersX[4] = {0.0f, wF * c, -hF * s, wF * c - hF * s};
+    const keel::f32 cornersY[4] = {0.0f, wF * s, hF * c, wF * s + hF * c};
+    keel::f32 minX = cornersX[0], maxX = cornersX[0];
+    keel::f32 minY = cornersY[0], maxY = cornersY[0];
+    for (keel::usize i = 1u; i < 4u; ++i) {
+        minX = keel::min(minX, cornersX[i]);
+        maxX = keel::max(maxX, cornersX[i]);
+        minY = keel::min(minY, cornersY[i]);
+        maxY = keel::max(maxY, cornersY[i]);
+    }
+    const keel::i32 bx0 = keel::max(clip.scissor.x0, keel::floor_i32(pxPos.x + minX) - 1);
+    const keel::i32 by0 = keel::max(clip.scissor.y0, keel::floor_i32(pxPos.y + minY) - 1);
+    const keel::i32 bx1 = keel::min(clip.scissor.x1, keel::ceil_i32(pxPos.x + maxX) + 1);
+    const keel::i32 by1 = keel::min(clip.scissor.y1, keel::ceil_i32(pxPos.y + maxY) + 1);
+    for (keel::i32 y = by0; y < by1; ++y) {
+        const keel::f32 dy = (keel::as<keel::f32>(y) + 0.5f) - pxPos.y;
+        keel::u32* dstRow = m_impl->target + keel::as<keel::usize>(y) * m_impl->stride;
+        for (keel::i32 x = bx0; x < bx1; ++x) {
+            const keel::f32 dx = (keel::as<keel::f32>(x) + 0.5f) - pxPos.x;
+            const keel::f32 sx = dx * c + dy * s;
+            const keel::f32 sy = -dx * s + dy * c;
+            if (sx < 0.0f || sy < 0.0f || sx >= wF || sy >= hF) continue;
+            const keel::u32 px = BilinearSample(m_impl->textPatch.data(), pw, ph, pw, sx / wF, sy / hF);
+            if ((px >> 24u) > 0u) {
+                clip.BlendPixel(dstRow + x, x, y, px, 255u);
+            }
+        }
+    }
+#else
+    keel::unused(text, pos, fontSize, color, style, angleDeg);
+#endif
+}
+
+void SwCanvas::DrawTextBox(
+    keel::StringRef text,
+    Rect bounds,
+    keel::f32 fontSize,
+    Color color,
+    keel::f32 alignX,
+    keel::f32 alignY
+) {
+    DrawTextBoxStyled(text, bounds, fontSize, color, FontStyle::Regular, alignX, alignY);
+}
+
+void SwCanvas::DrawTextBoxStyled(
+    keel::StringRef text,
+    Rect bounds,
+    keel::f32 fontSize,
+    Color color,
+    FontStyle style,
+    keel::f32 alignX,
+    keel::f32 alignY
+) {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    if (!m_impl || !m_impl->HasTarget() || !m_impl->textEngine.IsAvailable() ||
+        text.empty() || color.a == 0u || fontSize <= 0.0f || bounds.w <= 0.0f || bounds.h <= 0.0f) {
+        return;
+    }
+    const keel::f32 eff = m_impl->EffScale();
+    const Rect bPx = m_impl->ToPxRect(bounds);
+    const auto& clip = m_impl->ActiveClipRef();
+    const Rect clipPx = clip.scissor.ToRect();
+    if (clipPx.w <= 0.0f || clipPx.h <= 0.0f) return;
+
+    if (!clip.HasRoundedClip()) {
+        keel::discard(m_impl->textEngine.DrawTextBox(
+            m_impl->target, m_impl->width, m_impl->height, m_impl->stride,
+            text, bPx, fontSize * eff, color, style, alignX, alignY, clipPx, m_impl->textSettings, eff
+        ));
+        return;
+    }
+
+    const Vec2 sz = MeasureTextStyled(text, fontSize, style);
+    const keel::f32 tx = bounds.x + (bounds.w - sz.x) * alignX;
+    const keel::f32 ty = bounds.y + (bounds.h - sz.y) * alignY;
+    DrawTextStyled(text, Vec2(tx, ty), fontSize, color, style, 0.0f);
+#else
+    keel::unused(text, bounds, fontSize, color, style, alignX, alignY);
+#endif
+}
+
+keel::StringRef SwCanvas::GetTextEngineName() const noexcept {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    return TextEngine::BackendName();
+#else
+    return "None";
+#endif
+}
+
+bool SwCanvas::SupportsFontHinting() const noexcept {
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    return true;
+#else
+    return false;
+#endif
+}
+
+void SwCanvas::SetTextRenderSettings(const TextRenderSettings& settings) noexcept {
+    if (m_impl) m_impl->textSettings = settings;
+}
+
+const TextRenderSettings& SwCanvas::GetTextRenderSettings() const noexcept {
+    static constexpr TextRenderSettings kDefault{};
+    return m_impl ? m_impl->textSettings : kDefault;
+}
+
+Vec2 SwCanvas::GetImageSize(keel::StringRef source) {
+    if (!m_impl || source.empty()) return {0.0f, 0.0f};
+    return m_impl->imageCache.ProbeSize(source);
+}
+
+bool SwCanvas::DrawImage(keel::StringRef source, Rect destRect, keel::f32 cornerRadius, keel::u8 opacity) {
+    if (!m_impl || !m_impl->HasTarget() || source.empty() || opacity == 0u ||
+        destRect.w <= 0.0f || destRect.h <= 0.0f) {
+        return false;
+    }
+    const CachedImageEntry* img = m_impl->imageCache.ResolvePixels(source);
+    if (!img || !img->valid || img->width == 0u || img->height == 0u) return false;
+
+    const keel::f32 eff = m_impl->EffScale();
+    m_impl->BlitPremulImage(
+        img->pixels.data(), img->width, img->height, img->width,
+        m_impl->ToPxRect(destRect), cornerRadius * eff, false, Color(255, 255, 255, 255), opacity, false
+    );
+    return true;
+}
+
+bool SwCanvas::DrawImageMask(keel::StringRef source, Rect destRect, Color tint, keel::f32 cornerRadius) {
+    if (!m_impl || !m_impl->HasTarget() || source.empty() || tint.a == 0u ||
+        destRect.w <= 0.0f || destRect.h <= 0.0f) {
+        return false;
+    }
+    const CachedImageEntry* img = m_impl->imageCache.ResolvePixels(source);
+    if (!img || !img->valid || img->width == 0u || img->height == 0u) return false;
+
+    const keel::f32 eff = m_impl->EffScale();
+    m_impl->BlitPremulImage(
+        img->pixels.data(), img->width, img->height, img->width,
+        m_impl->ToPxRect(destRect), cornerRadius * eff, true, tint, 255u, false
+    );
+    return true;
+}
+
+bool SwCanvas::DrawPixels(PixelRef pixels, Rect destRect, keel::f32 cornerRadius, keel::u8 opacity) {
+    if (!m_impl || !m_impl->HasTarget() || pixels.Empty() || opacity == 0u ||
+        destRect.w <= 0.0f || destRect.h <= 0.0f) {
+        return false;
+    }
+    const keel::f32 eff = m_impl->EffScale();
+    m_impl->BlitPremulImage(
+        pixels.Flat().data(), pixels.Width(), pixels.Height(), pixels.Width(),
+        m_impl->ToPxRect(destRect), cornerRadius * eff, false, Color(255, 255, 255, 255), opacity, false
+    );
+    return true;
+}
+
+void SwCanvas::TrimCaches() noexcept {
+    if (!m_impl) return;
+#if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
+    m_impl->textEngine.TrimCaches();
+#endif
+    m_impl->imageCache.Clear();
+    m_impl->layerCache.clear();
+    m_impl->layerCacheBytes = 0u;
+    m_impl->depthBuffer.clear();
+}
+
+keel::UniquePtr<ICanvas> CreateSwCanvas(bool loadDefaultFonts) {
+    return keel::make_unique<SwCanvas>(loadDefaultFonts);
+}
+
+void RegisterSwVectorBackend() noexcept {
+    RegisterDefaultVectorCanvasFactory(&CreateSwCanvas);
+}
+
+} // namespace guikit::sw

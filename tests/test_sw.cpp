@@ -1,0 +1,366 @@
+#include "guikit/sw.hpp"
+#include "guikit/graphics/draw_list.hpp"
+#include "guikit/core/assets.hpp"
+#include "keel/array.h"
+#include "keel/io.h"
+#include "keel/math.h"
+#include "keel/static_array.h"
+
+namespace {
+
+keel::i32 g_failures = 0;
+
+void Check(bool cond, keel::StringRef msg) noexcept {
+    if (!cond) {
+        keel::eprintln("[FAIL] {}", msg);
+        ++g_failures;
+    }
+}
+
+using guikit::Color;
+using guikit::ColoredVertex2D;
+using guikit::DrawList;
+using guikit::FillRule;
+using guikit::FontStyle;
+using guikit::GpuShaderPassDesc;
+using guikit::Gradient;
+
+[[nodiscard]] Color UnpackAbgr(keel::u32 px) noexcept {
+    return Color(
+        keel::as<keel::u8>(px & 0xFFu),
+        keel::as<keel::u8>((px >> 8u) & 0xFFu),
+        keel::as<keel::u8>((px >> 16u) & 0xFFu),
+        keel::as<keel::u8>((px >> 24u) & 0xFFu)
+    );
+}
+using guikit::Line3D;
+using guikit::PathPaint;
+using guikit::PixelRef;
+using guikit::Rect;
+using guikit::Scene3DPassDesc;
+using guikit::Vec2;
+using guikit::VectorPath;
+using guikit::Vertex3D;
+using guikit::sw::SwCanvas;
+
+struct Surface {
+    keel::u32 w{0u};
+    keel::u32 h{0u};
+    keel::Array<keel::u32> pixels;
+
+    Surface(keel::u32 width, keel::u32 height)
+        : w(width), h(height) {
+        pixels.resize(keel::as<keel::usize>(width) * height, 0u);
+    }
+
+    [[nodiscard]] Color At(keel::u32 x, keel::u32 y) const noexcept {
+        return UnpackAbgr(pixels[keel::as<keel::usize>(y) * w + x]);
+    }
+};
+
+void TestClearAndRectBlend() {
+    Surface s(128u, 128u);
+    SwCanvas c(false);
+    c.SetTarget(s.pixels.data(), s.w, s.h, s.w);
+    c.Begin(s.w, s.h, 1.0f);
+    c.Clear(Color(10, 20, 30, 255));
+    c.DrawRect(Rect(10.0f, 10.0f, 40.0f, 30.0f), Color(255, 0, 0, 128));
+    c.End();
+
+    const Color bg = s.At(5u, 5u);
+    Check(bg.r == 10 && bg.g == 20 && bg.b == 30 && bg.a == 255, "clear background pixel");
+    const Color mid = s.At(25u, 25u);
+    Check(mid.r > 120 && mid.r < 145 && mid.g < 15 && mid.b < 20 && mid.a == 255, "translucent rect SrcOver blend");
+}
+
+void TestRoundRectAndGradients() {
+    Surface s(160u, 80u);
+    SwCanvas c(false);
+    c.SetTarget(s.pixels.data(), s.w, s.h, s.w);
+    c.Begin(s.w, s.h, 1.0f);
+    c.Clear(Color(0, 0, 0, 255));
+    c.DrawRoundRect(Rect(10.0f, 10.0f, 60.0f, 60.0f), 20.0f, Color(20, 200, 80, 255), Color(255, 255, 255, 255), 2.0f);
+
+    const Gradient lg = Gradient::Linear(Color(255, 0, 0, 255), Color(0, 0, 255, 255), 90.0f);
+    c.DrawGradientRoundRect(Rect(85.0f, 10.0f, 60.0f, 60.0f), 10.0f, lg);
+    c.End();
+
+    Check(s.At(11u, 11u).g < 10 && s.At(11u, 11u).r < 10, "rounded corner outside is empty");
+    Check(s.At(40u, 40u).g > 180, "rounded rect interior fill");
+    Check(s.At(40u, 11u).r > 150 && s.At(40u, 11u).b > 150, "rounded rect stroke rim");
+
+    const Color gLeft = s.At(95u, 40u);
+    const Color gRight = s.At(135u, 40u);
+    Check(gLeft.r > gLeft.b && gRight.b > gRight.r, "linear gradient varies left->right");
+
+    // Large diagonal (135 deg), vertical (180 deg), radial, and translucent gradients + rounded clip
+    Surface lgSurf(320u, 180u);
+    SwCanvas lc(false);
+    lc.SetTarget(lgSurf.pixels.data(), lgSurf.w, lgSurf.h, lgSurf.w);
+    lc.Begin(lgSurf.w, lgSurf.h, 1.0f);
+    lc.Clear(Color(0, 0, 0, 255));
+
+    const Gradient diag = Gradient::Linear(Color(255, 0, 0, 255), Color(0, 0, 255, 255), 135.0f);
+    lc.DrawGradientRoundRect(Rect(0.0f, 0.0f, 160.0f, 180.0f), 12.0f, diag);
+    const Color dTL = lgSurf.At(20u, 20u);
+    const Color dMid = lgSurf.At(80u, 90u);
+    const Color dBR = lgSurf.At(140u, 160u);
+    Check(dTL.r > dMid.r && dMid.r > dBR.r, "135-deg gradient red decreases monotonically");
+    Check(dTL.b < dMid.b && dMid.b < dBR.b, "135-deg gradient blue increases monotonically");
+
+    const Gradient vert = Gradient::Linear(Color(0, 255, 0, 255), Color(0, 0, 255, 255), 180.0f);
+    lc.DrawGradientRoundRect(Rect(160.0f, 0.0f, 160.0f, 90.0f), 10.0f, vert);
+    const Color vTop = lgSurf.At(240u, 10u);
+    const Color vBot = lgSurf.At(240u, 80u);
+    Check(vTop.g > vTop.b && vBot.b > vBot.g, "180-deg vertical gradient varies top->bottom");
+
+    // Radial gradient + translucent overlay
+    const Gradient rad = Gradient::Radial(Color(255, 255, 255, 255), Color(0, 0, 0, 255));
+    lc.DrawGradientRoundRect(Rect(160.0f, 90.0f, 160.0f, 90.0f), 8.0f, rad);
+    Check(lgSurf.At(240u, 135u).r > lgSurf.At(175u, 105u).r, "radial gradient brighter at center");
+
+    const Gradient trans = Gradient::Linear(Color(255, 0, 0, 128), Color(0, 255, 0, 128), 90.0f);
+    lc.DrawRect(Rect(0.0f, 0.0f, 100.0f, 40.0f), Color(0, 0, 255, 255));
+    lc.DrawGradientRoundRect(Rect(0.0f, 0.0f, 100.0f, 40.0f), 0.0f, trans);
+    const Color trLeft = lgSurf.At(10u, 20u);
+    const Color trRight = lgSurf.At(90u, 20u);
+    Check(trLeft.r > 100 && trLeft.b > 100 && trRight.g > 100 && trRight.b > 100, "translucent gradient blends over bg");
+
+    // Gradient inside PushRoundedClip respects rounded clip corner
+    lc.Clear(Color(0, 0, 0, 255));
+    lc.PushRoundedClip(Rect(20.0f, 20.0f, 120.0f, 120.0f), 30.0f);
+    lc.DrawGradientRoundRect(Rect(0.0f, 0.0f, 160.0f, 160.0f), 0.0f, diag);
+    lc.PopClip();
+    lc.End();
+    Check(lgSurf.At(22u, 22u).r < 5 && lgSurf.At(22u, 22u).b < 5, "gradient respects rounded clip corner");
+    Check(lgSurf.At(80u, 80u).r > 80 && lgSurf.At(80u, 80u).b > 80, "gradient fills inside rounded clip");
+}
+
+void TestRoundedClipAndShadow() {
+    Surface s(120u, 120u);
+    SwCanvas c(false);
+    c.SetTarget(s.pixels.data(), s.w, s.h, s.w);
+    c.Begin(s.w, s.h, 1.0f);
+    c.Clear(Color(240, 240, 240, 255));
+    c.DrawShadow(Rect(30.0f, 30.0f, 60.0f, 60.0f), 8.0f, 12.0f, Vec2(0.0f, 4.0f), Color(0, 0, 0, 120));
+    Check(s.At(60u, 96u).r < 240, "drop shadow darkens below card");
+
+    c.Clear(Color(0, 0, 0, 255));
+    Check(c.SupportsRoundedClip(), "SupportsRoundedClip is true");
+    c.PushRoundedClip(Rect(20.0f, 20.0f, 80.0f, 80.0f), 25.0f);
+    c.DrawRect(Rect(0.0f, 0.0f, 120.0f, 120.0f), Color(255, 100, 50, 255));
+    c.PopClip();
+    c.End();
+
+    Check(s.At(22u, 22u).r < 5, "PushRoundedClip masks top-left corner");
+    Check(s.At(60u, 60u).r > 240, "PushRoundedClip preserves center");
+}
+
+void TestPathEvenOddAndDashedStroke() {
+    Surface s(120u, 120u);
+    SwCanvas c(false);
+    c.SetTarget(s.pixels.data(), s.w, s.h, s.w);
+    c.Begin(s.w, s.h, 1.0f);
+    c.Clear(Color(0, 0, 0, 255));
+
+    VectorPath p;
+    p.MoveTo(Vec2(10.0f, 10.0f));
+    p.LineTo(Vec2(90.0f, 10.0f));
+    p.LineTo(Vec2(90.0f, 90.0f));
+    p.LineTo(Vec2(10.0f, 90.0f));
+    p.Close();
+    // Inner hole
+    p.MoveTo(Vec2(30.0f, 30.0f));
+    p.LineTo(Vec2(70.0f, 30.0f));
+    p.LineTo(Vec2(70.0f, 70.0f));
+    p.LineTo(Vec2(30.0f, 70.0f));
+    p.Close();
+
+    PathPaint paint{};
+    paint.fillColor = Color(0, 180, 255, 255);
+    paint.fillRule = FillRule::EvenOdd;
+    paint.renderFill = true;
+    c.DrawPath(p, paint);
+
+    VectorPath line;
+    line.MoveTo(Vec2(10.0f, 105.0f));
+    line.LineTo(Vec2(110.0f, 105.0f));
+    PathPaint dp{};
+    dp.strokeColor = Color(255, 255, 0, 255);
+    dp.strokeWidthPx = 4.0f;
+    dp.renderStroke = true;
+    dp.dashed = true;
+    dp.dashOnPx = 10.0f;
+    dp.dashOffPx = 10.0f;
+    c.DrawPath(line, dp);
+    c.End();
+
+    Check(s.At(20u, 20u).b > 200, "EvenOdd outer ring filled");
+    Check(s.At(50u, 50u).b < 5, "EvenOdd inner hole remains empty");
+    Check(s.At(15u, 105u).r > 200 && s.At(25u, 105u).r < 20, "dashed stroke alternates on/off");
+}
+
+void TestGouraudTrianglesAndScene3D() {
+    Surface s(128u, 128u);
+    SwCanvas c(false);
+    c.SetTarget(s.pixels.data(), s.w, s.h, s.w);
+    c.Begin(s.w, s.h, 1.0f);
+    c.Clear(Color(0, 0, 0, 255));
+
+    const keel::StaticArray<ColoredVertex2D, 3> tri = {{
+        {Vec2(10.0f, 10.0f), Color(255, 0, 0, 255)},
+        {Vec2(110.0f, 10.0f), Color(0, 255, 0, 255)},
+        {Vec2(10.0f, 110.0f), Color(0, 0, 255, 255)}
+    }};
+    c.DrawTriangles(tri.as_ref());
+    Check(s.At(20u, 20u).r > 180 && s.At(90u, 15u).g > 150, "Gouraud vertex interpolation");
+
+    c.Clear(Color(0, 0, 0, 255));
+    // Far red triangle covering center (depth = 0.2), near blue triangle covering center (depth = 0.8)
+    const keel::StaticArray<Vertex3D, 6> tris = {{
+        {Vec2(20.0f, 20.0f), 0.2f, Color(255, 0, 0, 255)},
+        {Vec2(100.0f, 20.0f), 0.2f, Color(255, 0, 0, 255)},
+        {Vec2(60.0f, 100.0f), 0.2f, Color(255, 0, 0, 255)},
+        {Vec2(40.0f, 20.0f), 0.8f, Color(0, 0, 255, 255)},
+        {Vec2(80.0f, 20.0f), 0.8f, Color(0, 0, 255, 255)},
+        {Vec2(60.0f, 90.0f), 0.8f, Color(0, 0, 255, 255)}
+    }};
+    const keel::StaticArray<Line3D, 1> lines = {{
+        {Vec2(10.0f, 50.0f), Vec2(110.0f, 50.0f), 0.5f, 0.5f, 3.0f, Color(0, 255, 0, 255)}
+    }};
+    Scene3DPassDesc scene{};
+    scene.viewportRect = Rect(0.0f, 0.0f, 128.0f, 128.0f);
+    scene.opaqueVertices = tris.as_ref();
+    scene.lines = lines.as_ref();
+    c.DrawScene3D(scene);
+    c.End();
+
+    Check(s.At(60u, 50u).b > 200 && s.At(60u, 50u).r < 20, "Z-buffer keeps closer blue triangle in front of line & red tri");
+    Check(s.At(30u, 50u).g > 200, "Z-buffer keeps mid-depth line visible outside near triangle");
+}
+
+void TestTextAndImageAndRetainedAndShaderPass() {
+    Surface s(256u, 128u);
+    SwCanvas c(true);
+    c.SetTarget(s.pixels.data(), s.w, s.h, s.w);
+    c.Begin(s.w, s.h, 1.0f);
+    c.Clear(Color(15, 20, 28, 255));
+
+    // Text rendering via embedded Roboto / JetBrainsMono
+    if (c.GetTextEngineName() != "None") {
+        const Vec2 m = c.MeasureText("GuiKit SW", 18.0f);
+        Check(m.x > 10.0f && m.y > 10.0f, "MeasureText returns valid metrics");
+        c.DrawText("GuiKit SW", Vec2(12.0f, 12.0f), 18.0f, Color(255, 255, 255, 255));
+        bool anyBright = false;
+        for (keel::u32 y = 10u; y < 40u; ++y) {
+            for (keel::u32 x = 10u; x < 120u; ++x) {
+                if (s.At(x, y).r > 180) anyBright = true;
+            }
+        }
+        Check(anyBright, "DrawText rasterizes bright glyph pixels");
+    }
+
+    // DrawPixels with rounded corners
+    keel::StaticArray<keel::u32, 4> tex = {{
+        0xFF0000FFu, 0xFF00FF00u,
+        0xFFFF0000u, 0xFFFFFFFFu
+    }};
+    Check(c.DrawPixels(PixelRef(tex.as_ref(), 2u, 2u), Rect(10.0f, 60.0f, 40.0f, 40.0f), 0.0f, 255u), "DrawPixels ok");
+    Check(s.At(12u, 62u).r > 200 && s.At(48u, 62u).g > 200, "DrawPixels quadrant colors match ABGR8888");
+
+    // IRetainedLayerCanvas bake & replay
+    DrawList dl;
+    dl.Reset();
+    dl.PushRect(Rect(0.0f, 0.0f, 40.0f, 40.0f), Color(255, 0, 255, 255));
+    Check(c.BakeCachedLayer(42u, 100u, Vec2(40.0f, 40.0f), dl), "BakeCachedLayer ok");
+    Check(c.IsCachedLayerValid(42u, 100u, Vec2(40.0f, 40.0f), 1.0f), "IsCachedLayerValid true");
+    Check(c.DrawCachedLayer(42u, 100u, Rect(70.0f, 60.0f, 40.0f, 40.0f)), "DrawCachedLayer ok");
+    Check(s.At(90u, 80u).r > 200 && s.At(90u, 80u).b > 200, "cached layer blitted magenta");
+
+    // CPU 2D LUT field pass (DrawGpuShaderPass)
+    keel::StaticArray<keel::f32, 4> field = {{0.0f, 1.0f, 0.5f, 1.0f}};
+    keel::StaticArray<keel::u32, 256> lut{};
+    for (keel::u32 i = 0u; i < 256u; ++i) {
+        lut[i] = 0xFF000000u | i; // Red ramp in ABGR8888
+    }
+    GpuShaderPassDesc pass{};
+    pass.plotRect = Rect(130.0f, 60.0f, 80.0f, 40.0f);
+    pass.bgColor = Color(0, 0, 0, 255);
+    pass.dataField = keel::MdRef<keel::f32, 2>(field.as_ref(), 2u, 2u);
+    pass.dataNormOffset = 0.0f;
+    pass.dataNormScale = 1.0f;
+    pass.lutAbgr256 = lut.as_ref();
+    Check(c.DrawGpuShaderPass(pass, false), "DrawGpuShaderPass CPU LUT ok");
+    Check(s.At(195u, 70u).r > 200 && s.At(140u, 70u).r < 20, "DrawGpuShaderPass maps field through LUT");
+    c.End();
+}
+
+void TestStrokeJoinsAndTranslucentMerge() {
+    Surface s(128u, 128u);
+    SwCanvas c(false);
+    c.SetTarget(s.pixels.data(), s.w, s.h, s.w);
+    c.Begin(s.w, s.h, 1.0f);
+    c.Clear(Color(0, 0, 0, 0));
+
+    // Thick 90-degree L-bend with translucent cyan stroke at vertex (64, 64)
+    VectorPath bend;
+    bend.MoveTo(Vec2(24.0f, 64.0f));
+    bend.LineTo(Vec2(64.0f, 64.0f));
+    bend.LineTo(Vec2(64.0f, 24.0f));
+    PathPaint paint{};
+    paint.renderFill = false;
+    paint.renderStroke = true;
+    paint.strokeWidthPx = 12.0f;
+    paint.strokeColor = Color(0, 200, 255, 128);
+    c.DrawPath(bend, paint);
+    c.End();
+
+    // Outer corner pixel at (67, 67) lies outside both segment butt quads — must be filled by round join
+    const Color outerCorner = s.At(67u, 67u);
+    Check(outerCorner.a >= 115u && outerCorner.a <= 140u, "round join fills sharp outer L-bend corner without double-alpha");
+
+    // Vertex overlap pixel at (64, 64) must NOT double-blend (~192) or cancel (0)
+    const Color overlapPx = s.At(64u, 64u);
+    Check(overlapPx.a >= 115u && overlapPx.a <= 140u, "NonZero merge keeps translucent corner alpha == ~128");
+}
+
+void TestFullContextFrame() {
+    Surface s(320u, 200u);
+    auto canvas = guikit::sw::CreateSwCanvas(true);
+    canvas->SetTarget(s.pixels.data(), s.w, s.h, s.w);
+
+    guikit::Context ui;
+    ui.BeginFrame(guikit::Vec2{320.0f, 200.0f}, 1.0f, 1.0f);
+    if (auto col = guikit::Column(ui, {.gap = 8.0f, .padding = guikit::Padding::All(16.0f)})) {
+        guikit::Heading(ui, {.label = "GuiKit Bare-Metal UI"});
+        guikit::Text(ui, "Pure C++20 SwCanvas");
+        keel::discard(guikit::Button(ui, {.text = "Run"}));
+    }
+    ui.EndFrame(*canvas);
+
+    keel::u32 nonZero = 0u;
+    for (keel::u32 px : s.pixels) {
+        if ((px & 0x00FFFFFFu) != 0u) ++nonZero;
+    }
+    Check(nonZero > 1000u, "Full Context frame renders rich UI pixels");
+}
+
+} // namespace
+
+int main() {
+    TestClearAndRectBlend();
+    TestRoundRectAndGradients();
+    TestRoundedClipAndShadow();
+    TestPathEvenOddAndDashedStroke();
+    TestStrokeJoinsAndTranslucentMerge();
+    TestGouraudTrianglesAndScene3D();
+    TestTextAndImageAndRetainedAndShaderPass();
+    TestFullContextFrame();
+
+    if (g_failures == 0) {
+        keel::println("[PASS] guikit::sw all tests passed!");
+        return 0;
+    }
+    keel::eprintln("[FAIL] guikit::sw had {} failure(s).", g_failures);
+    return 1;
+}
