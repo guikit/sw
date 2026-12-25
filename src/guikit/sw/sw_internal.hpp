@@ -1,11 +1,15 @@
 #pragma once
 
+#include "guikit/graphics/draw_list.hpp"
 #include "guikit/graphics/image_cache.hpp"
 #include "guikit/sw/sw_canvas.hpp"
 #include "guikit/sw/sw_clip.hpp"
+#include "keel/arena.h"
 #include "keel/array.h"
+#include "keel/atomic.h"
 #include "keel/hash_map.h"
 #include "keel/small_array.h"
+#include "keel/sync.h"
 
 #if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
 #include "guikit/backend/text_engine.hpp"
@@ -79,7 +83,34 @@ struct SwCanvas::Impl {
     keel::Array<CachedLayerEntry> layerCache;
     keel::usize layerCacheBytes{0u};
 
+    // Deferred DrawList & SMP tile-band state
+    DrawList deferredList{};
+    keel::Arena deferredGpuArena{4096};
+    bool recording{false};
+    bool replayingTile{false};
+    keel::f32 frameStartScale{1.0f};
+
+    ParallelTileFn parallelFn{nullptr};
+    void* parallelUserCtx{nullptr};
+    keel::u32 parallelWorkers{1u};
+
+    keel::Mutex cacheMutex{};
+    Impl* sharedCaches{nullptr};
+
+    bool useTileBand{false};
+    keel::i32 tileBandY0{0};
+    keel::i32 tileBandY1{0};
+
+    keel::Array<keel::UniquePtr<SwCanvas>> tileWorkers{};
+    keel::Mutex workerPoolMu{};
+    keel::Array<keel::u32> idleWorkers{};
+
     Impl() { ResetRootClip(); }
+
+    [[nodiscard]] Impl* CacheOwner() noexcept { return sharedCaches ? sharedCaches : this; }
+    [[nodiscard]] const Impl* CacheOwner() const noexcept { return sharedCaches ? sharedCaches : this; }
+
+    void FlushDeferred(SwCanvas& owner);
 
     [[nodiscard]] bool HasTarget() const noexcept {
         return target != nullptr && width > 0u && height > 0u && stride >= width;
@@ -114,7 +145,10 @@ struct SwCanvas::Impl {
     void ResetRootClip() {
         clipStack.clear();
         detail::ClipState root{};
-        root.scissor = detail::ScissorRect{0, 0, keel::as<keel::i32>(width), keel::as<keel::i32>(height)};
+        const keel::i32 h = keel::as<keel::i32>(height);
+        const keel::i32 y0 = useTileBand ? keel::clamp(tileBandY0, 0, h) : 0;
+        const keel::i32 y1 = useTileBand ? keel::clamp(tileBandY1, y0, h) : h;
+        root.scissor = detail::ScissorRect{0, y0, keel::as<keel::i32>(width), y1};
         clipStack.push_back(keel::move(root));
     }
 

@@ -196,6 +196,14 @@ public:
 
     void TrimCaches() noexcept override;
 
+    using ParallelTileFn = void(*)(
+        keel::u32 tileCount,
+        void* userCtx,
+        void(*tileBody)(keel::u32 tileIdx, void* bodyCtx),
+        void* bodyCtx
+    );
+    void SetParallelExecutor(ParallelTileFn fn, void* userCtx = nullptr, keel::u32 workerCount = 1u) noexcept;
+
     struct Impl;
 
 private:

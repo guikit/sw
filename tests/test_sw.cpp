@@ -324,6 +324,168 @@ void TestStrokeJoinsAndTranslucentMerge() {
     Check(overlapPx.a >= 115u && overlapPx.a <= 140u, "NonZero merge keeps translucent corner alpha == ~128");
 }
 
+void TestMultiTileParallelEquivalence() {
+    static constexpr keel::u32 kW = 320u;
+    static constexpr keel::u32 kH = 260u;
+
+    // Shared embedded assets/pixels/field/lut for both single-threaded and multi-tile passes
+    keel::StaticArray<keel::u32, 4> tex = {{
+        0xFF0000FFu, 0xFF00FF00u,
+        0xFFFF0000u, 0xFFFFFFFFu
+    }};
+    keel::StaticArray<keel::f32, 4> field = {{0.1f, 0.9f, 0.4f, 0.8f}};
+    keel::StaticArray<keel::u32, 256> lut{};
+    for (keel::u32 i = 0u; i < 256u; ++i) {
+        lut[i] = 0xFF000000u | (i << 8u) | (255u - i);
+    }
+
+    DrawList layerDl;
+    layerDl.Reset();
+    layerDl.PushRoundRect(Rect(2.0f, 2.0f, 44.0f, 44.0f), 8.0f, Color(200, 80, 255, 255), Color(255, 255, 255, 255), 2.0f);
+
+    auto renderScene = [&](SwCanvas& c, Surface& s) {
+        c.SetTarget(s.pixels.data(), s.w, s.h, s.w);
+        c.Begin(s.w, s.h, 1.0f);
+        // Bake inside Begin() to verify frame-1 bakes preserve deferred recording
+        Check(c.BakeCachedLayer(777u, 12345u, Vec2(48.0f, 48.0f), layerDl), "tile test BakeCachedLayer ok");
+
+        c.Clear(Color(18, 22, 30, 255));
+        c.DrawRect(Rect(10.0f, 40.0f, 90.0f, 60.0f), Color(220, 60, 40, 180));
+        c.DrawRoundRect(Rect(60.0f, 48.0f, 120.0f, 80.0f), 14.0f, Color(30, 140, 210, 220), Color(255, 255, 255, 200), 2.5f);
+        c.DrawShadow(Rect(150.0f, 52.0f, 110.0f, 76.0f), 12.0f, 14.0f, Vec2(0.0f, 6.0f), Color(0, 0, 0, 130), 2.0f);
+
+        const Gradient lin = Gradient::Linear(Color(255, 120, 0, 255), Color(0, 180, 255, 200), 135.0f);
+        c.DrawGradientRoundRect(Rect(18.0f, 110.0f, 130.0f, 90.0f), 16.0f, lin, Color(255, 255, 255, 180), 2.0f);
+        const Gradient rad = Gradient::Radial(Color(255, 255, 255, 220), Color(40, 0, 120, 120));
+        c.DrawGradientRoundRect(Rect(160.0f, 110.0f, 120.0f, 90.0f), 12.0f, rad);
+
+        // Nested transform + rectangular & rounded clips crossing 64px tile boundaries
+        c.PushTransform(guikit::Transform2D{1.0f, Vec2(8.0f, 6.0f)});
+        c.PushRoundedClip(Rect(30.0f, 50.0f, 220.0f, 160.0f), 28.0f);
+        c.DrawRect(Rect(0.0f, 0.0f, 300.0f, 250.0f), Color(80, 200, 120, 56));
+        c.DrawLine(Vec2(10.0f, 20.0f), Vec2(250.0f, 190.0f), Color(255, 240, 80, 255), 3.0f);
+        c.DrawArc(Vec2(120.0f, 128.0f), 46.0f, 0.2f, 4.8f, Color(255, 100, 180, 255), 4.0f, true);
+        c.PopClip();
+        c.PushClip(Rect(20.0f, 120.0f, 260.0f, 120.0f));
+        c.DrawRect(Rect(10.0f, 110.0f, 280.0f, 140.0f), Color(40, 80, 220, 48));
+        c.PopClip();
+        c.PopTransform();
+
+        // EvenOdd hole path + dashed stroke straddling tile boundary y=128/192
+        VectorPath p;
+        p.MoveTo(Vec2(24.0f, 100.0f));
+        p.LineTo(Vec2(124.0f, 100.0f));
+        p.LineTo(Vec2(124.0f, 210.0f));
+        p.LineTo(Vec2(24.0f, 210.0f));
+        p.Close();
+        p.MoveTo(Vec2(48.0f, 122.0f));
+        p.LineTo(Vec2(100.0f, 122.0f));
+        p.LineTo(Vec2(100.0f, 188.0f));
+        p.LineTo(Vec2(48.0f, 188.0f));
+        p.Close();
+        PathPaint fillPaint{};
+        fillPaint.fillColor = Color(0, 210, 255, 160);
+        fillPaint.fillRule = FillRule::EvenOdd;
+        fillPaint.renderFill = true;
+        c.DrawPath(p, fillPaint);
+
+        VectorPath dash;
+        dash.MoveTo(Vec2(10.0f, 64.0f));
+        dash.LineTo(Vec2(300.0f, 192.0f));
+        PathPaint dashPaint{};
+        dashPaint.strokeColor = Color(255, 255, 120, 255);
+        dashPaint.strokeWidthPx = 4.0f;
+        dashPaint.renderStroke = true;
+        dashPaint.dashed = true;
+        dashPaint.dashOnPx = 10.0f;
+        dashPaint.dashOffPx = 6.0f;
+        c.DrawPath(dash, dashPaint);
+
+        c.DrawTriangle(
+            Vec2(180.0f, 40.0f), Vec2(290.0f, 110.0f), Vec2(210.0f, 170.0f),
+            Color(255, 90, 90, 140), Color(255, 255, 255, 220), 2.0f
+        );
+        const keel::StaticArray<ColoredVertex2D, 3> tri = {{
+            {Vec2(80.0f, 170.0f), Color(255, 0, 0, 200)},
+            {Vec2(220.0f, 180.0f), Color(0, 255, 0, 200)},
+            {Vec2(150.0f, 250.0f), Color(0, 0, 255, 200)}
+        }};
+        c.DrawTriangles(tri.as_ref());
+
+        // 3D depth-buffered scene straddling y=192
+        const keel::StaticArray<Vertex3D, 6> tris3d = {{
+            {Vec2(190.0f, 160.0f), 0.2f, Color(255, 40, 40, 255)},
+            {Vec2(290.0f, 160.0f), 0.2f, Color(255, 120, 40, 255)},
+            {Vec2(240.0f, 240.0f), 0.2f, Color(200, 40, 40, 255)},
+            {Vec2(210.0f, 165.0f), 0.8f, Color(40, 120, 255, 255)},
+            {Vec2(270.0f, 165.0f), 0.8f, Color(40, 220, 255, 255)},
+            {Vec2(240.0f, 232.0f), 0.8f, Color(40, 40, 255, 255)}
+        }};
+        const keel::StaticArray<Line3D, 1> lines3d = {{
+            {Vec2(185.0f, 192.0f), Vec2(295.0f, 192.0f), 0.5f, 0.5f, 3.0f, Color(0, 255, 120, 255)}
+        }};
+        Scene3DPassDesc scene3d{};
+        scene3d.viewportRect = Rect(180.0f, 155.0f, 120.0f, 95.0f);
+        scene3d.opaqueVertices = tris3d.as_ref();
+        scene3d.lines = lines3d.as_ref();
+        c.DrawScene3D(scene3d);
+
+        // Text straddling y=64 and text box straddling y=128
+        if (c.GetTextEngineName() != "None") {
+            c.DrawText("SMP Tile Band Check", Vec2(16.0f, 54.0f), 20.0f, Color(255, 255, 255, 255));
+            c.DrawTextBox("Centered Box", Rect(40.0f, 114.0f, 180.0f, 28.0f), 16.0f, Color(255, 240, 200, 255), 0.5f, 0.5f);
+        }
+
+        // Pixels, cached layer, and CPU LUT shader pass crossing boundaries
+        Check(c.DrawPixels(PixelRef(tex.as_ref(), 2u, 2u), Rect(20.0f, 172.0f, 44.0f, 44.0f), 6.0f, 220u), "tile test DrawPixels ok");
+        Check(c.DrawCachedLayer(777u, 12345u, Rect(80.0f, 168.0f, 48.0f, 48.0f)), "tile test DrawCachedLayer ok");
+
+        GpuShaderPassDesc pass{};
+        pass.plotRect = Rect(240.0f, 40.0f, 60.0f, 60.0f);
+        pass.bgColor = Color(0, 0, 0, 255);
+        pass.dataField = keel::MdRef<keel::f32, 2>(field.as_ref(), 2u, 2u);
+        pass.dataNormOffset = 0.0f;
+        pass.dataNormScale = 1.0f;
+        pass.lutAbgr256 = lut.as_ref();
+        Check(c.DrawGpuShaderPass(pass, false), "tile test DrawGpuShaderPass ok");
+
+        c.End();
+    };
+
+    Surface singleSurf(kW, kH);
+    SwCanvas singleCanvas(true);
+    renderScene(singleCanvas, singleSurf);
+
+    struct ExecStats {
+        keel::u32 tilesRun{0u};
+    };
+    ExecStats stats{};
+    auto reverseExecutor = [](keel::u32 tileCount, void* userCtx, void(*tileBody)(keel::u32, void*), void* bodyCtx) {
+        auto* st = static_cast<ExecStats*>(userCtx);
+        // Dispatch in reverse order to prove tiles are strictly independent
+        for (keel::u32 i = tileCount; i > 0u; --i) {
+            tileBody(i - 1u, bodyCtx);
+            ++st->tilesRun;
+        }
+    };
+
+    Surface multiSurf(kW, kH);
+    SwCanvas multiCanvas(true);
+    multiCanvas.SetParallelExecutor(reverseExecutor, &stats, 4u);
+    renderScene(multiCanvas, multiSurf);
+
+    Check(stats.tilesRun == 5u, "multi-tile executor ran all 5 horizontal 64px bands for height 260");
+    Check(multiCanvas.HasActiveGpuPasses() == singleCanvas.HasActiveGpuPasses(), "HasActiveGpuPasses propagated from tile workers");
+
+    keel::usize diffPixels = 0u;
+    for (keel::usize i = 0u; i < singleSurf.pixels.size(); ++i) {
+        if (singleSurf.pixels[i] != multiSurf.pixels[i]) {
+            ++diffPixels;
+        }
+    }
+    Check(diffPixels == 0u, "multi-tile parallel output is bit-exact with single-threaded SwCanvas");
+}
+
 void TestFullContextFrame() {
     Surface s(320u, 200u);
     auto canvas = guikit::sw::CreateSwCanvas(true);
@@ -355,6 +517,7 @@ int main() {
     TestStrokeJoinsAndTranslucentMerge();
     TestGouraudTrianglesAndScene3D();
     TestTextAndImageAndRetainedAndShaderPass();
+    TestMultiTileParallelEquivalence();
     TestFullContextFrame();
 
     if (g_failures == 0) {

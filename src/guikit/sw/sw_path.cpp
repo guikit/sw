@@ -295,6 +295,10 @@ void SwCanvas::Impl::StrokeSubpathsAA(
 
 void SwCanvas::DrawPath(const VectorPath& path, const PathPaint& paint) {
     if (!m_impl || !m_impl->HasTarget() || path.Empty()) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushPath(path, paint);
+        return;
+    }
     const bool doFill = paint.renderFill && paint.fillColor.a > 0u;
     const bool doStroke = paint.renderStroke && paint.strokeColor.a > 0u && paint.strokeWidthPx > 0.0f;
     if (!doFill && !doStroke) return;
@@ -541,6 +545,10 @@ void SwCanvas::DrawTriangle(
     keel::f32 strokeWidth
 ) {
     if (!m_impl || !m_impl->HasTarget()) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushTriangle(p1, p2, p3, fill, stroke, strokeWidth);
+        return;
+    }
     if (fill.a > 0u) {
         m_impl->RasterizeTriangleGouraud(
             m_impl->ToPx(p1), fill,
@@ -558,6 +566,10 @@ void SwCanvas::DrawTriangle(
 
 void SwCanvas::DrawTriangles(keel::ArrayRef<ColoredVertex2D> vertices) {
     if (!m_impl || !m_impl->HasTarget()) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushTriangles(vertices);
+        return;
+    }
     const keel::usize n = vertices.size();
     for (keel::usize i = 0u; i + 2u < n; i += 3u) {
         const ColoredVertex2D& v0 = vertices[i];
@@ -576,6 +588,10 @@ void SwCanvas::DrawTriangles(keel::ArrayRef<ColoredVertex2D> vertices) {
 void SwCanvas::DrawScene3D(const Scene3DPassDesc& scene) {
     if (!m_impl || !m_impl->HasTarget()) return;
     if (scene.opaqueVertices.empty() && scene.lines.empty() && scene.translucentTris.empty()) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushScene3D(scene);
+        return;
+    }
 
     const keel::usize totalPx = keel::as<keel::usize>(m_impl->width) * m_impl->height;
     m_impl->depthBuffer.resize(totalPx);

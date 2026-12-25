@@ -194,20 +194,23 @@ namespace {
 
 void SwCanvas::Clear(Color color, keel::Optional<Rect> rect) {
     if (!m_impl || !m_impl->HasTarget()) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushClear(color, rect);
+        return;
+    }
     const keel::u32 raw = detail::PremultiplyColor(color);
-    const keel::i32 w = keel::as<keel::i32>(m_impl->width);
-    const keel::i32 h = keel::as<keel::i32>(m_impl->height);
+    const auto& clip = m_impl->ActiveClipRef();
 
-    keel::i32 x0 = 0;
-    keel::i32 y0 = 0;
-    keel::i32 x1 = w;
-    keel::i32 y1 = h;
+    keel::i32 x0 = clip.scissor.x0;
+    keel::i32 y0 = clip.scissor.y0;
+    keel::i32 x1 = clip.scissor.x1;
+    keel::i32 y1 = clip.scissor.y1;
     if (rect.has_value()) {
         const Rect pr = m_impl->ToPxRect(*rect);
-        x0 = keel::max(0, keel::floor_i32(pr.x));
-        y0 = keel::max(0, keel::floor_i32(pr.y));
-        x1 = keel::min(w, keel::ceil_i32(pr.Right()));
-        y1 = keel::min(h, keel::ceil_i32(pr.Bottom()));
+        x0 = keel::max(x0, keel::floor_i32(pr.x));
+        y0 = keel::max(y0, keel::floor_i32(pr.y));
+        x1 = keel::min(x1, keel::ceil_i32(pr.Right()));
+        y1 = keel::min(y1, keel::ceil_i32(pr.Bottom()));
     }
     if (x0 >= x1 || y0 >= y1) return;
 
@@ -219,6 +222,10 @@ void SwCanvas::Clear(Color color, keel::Optional<Rect> rect) {
 
 void SwCanvas::DrawRect(Rect rect, Color fill) {
     if (!m_impl || !m_impl->HasTarget() || fill.a == 0u || rect.w <= 0.0f || rect.h <= 0.0f) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushRect(rect, fill);
+        return;
+    }
     const Rect pr = m_impl->ToPxRect(rect);
     const auto& clip = m_impl->ActiveClipRef();
     const keel::i32 x0 = keel::max(clip.scissor.x0, keel::floor_i32(pr.x));
@@ -279,6 +286,10 @@ void SwCanvas::DrawRoundRect(
     keel::f32 strokeWidth
 ) {
     if (!m_impl || !m_impl->HasTarget() || rect.w <= 0.0f || rect.h <= 0.0f) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushRoundRect(rect, radius, fill, stroke, strokeWidth);
+        return;
+    }
     const keel::f32 eff = m_impl->EffScale();
     const Rect pr = m_impl->ToPxRect(rect);
     const keel::f32 r = keel::clamp(radius * eff, 0.0f, keel::min(pr.w, pr.h) * 0.5f);
@@ -365,6 +376,10 @@ void SwCanvas::DrawGradientRoundRect(
     const Gradient* strokeGradient
 ) {
     if (!m_impl || !m_impl->HasTarget() || rect.w <= 0.0f || rect.h <= 0.0f) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushGradientRoundRect(rect, radius, fill, stroke, strokeWidth, strokeGradient);
+        return;
+    }
     const keel::f32 eff = m_impl->EffScale();
     const Rect pr = m_impl->ToPxRect(rect);
     const keel::f32 r = keel::clamp(radius * eff, 0.0f, keel::min(pr.w, pr.h) * 0.5f);
@@ -600,6 +615,10 @@ void SwCanvas::DrawShadow(
     keel::f32 spread
 ) {
     if (!m_impl || !m_impl->HasTarget() || color.a == 0u || rect.w <= 0.0f || rect.h <= 0.0f) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushShadow(rect, cornerRadius, blurRadius, offset, color, spread);
+        return;
+    }
     const keel::f32 eff = m_impl->EffScale();
     const Rect base(
         rect.x + offset.x - spread,
@@ -681,6 +700,10 @@ void SwCanvas::DrawShadow(
 
 void SwCanvas::DrawLine(Vec2 p1, Vec2 p2, Color color, keel::f32 strokeWidth) {
     if (!m_impl || !m_impl->HasTarget() || color.a == 0u || strokeWidth <= 0.0f) return;
+    if (m_impl->recording) {
+        m_impl->deferredList.PushLine(p1, p2, color, strokeWidth);
+        return;
+    }
     const keel::f32 eff = m_impl->EffScale();
     const Vec2 a = m_impl->ToPx(p1);
     const Vec2 b = m_impl->ToPx(p2);
