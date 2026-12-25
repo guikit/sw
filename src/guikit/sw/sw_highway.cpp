@@ -672,6 +672,312 @@ void BlitBilinearPremulRowImpl(
     }
 }
 
+void ShadeLinearGradientCoreRowImpl(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::i32 lutPos,
+    keel::i32 lutStep,
+    keel::i32 maxLutFixed,
+    const keel::u32* fillLut,
+    bool allOpaque
+) {
+    if (!row || !fillLut || x0 >= x1) return;
+    keel::i32 x = x0;
+#if HWY_TARGET != HWY_SCALAR
+    const hn::ScalableTag<keel::i32> di32;
+    const hn::Rebind<keel::u32, decltype(di32)> du32;
+    const keel::i32 lanes = keel::as<keel::i32>(hn::Lanes(di32));
+    const auto vzero = hn::Zero(di32);
+    const auto vmax = hn::Set(di32, maxLutFixed);
+    const auto vstep = hn::Set(di32, lutStep);
+    const auto viota = hn::Iota(di32, 0);
+    const auto vbaseStep = hn::Mul(viota, vstep);
+
+    if (allOpaque) {
+        for (; x + lanes <= x1; x += lanes) {
+            const auto vpos = hn::Add(hn::Set(di32, lutPos), vbaseStep);
+            const auto vidx = hn::ShiftRight<16>(hn::Clamp(vpos, vzero, vmax));
+            hn::StoreU(hn::GatherIndex(du32, fillLut, vidx), du32, row + x);
+            lutPos += lutStep * lanes;
+        }
+    } else {
+        const hn::Repartition<keel::u8, decltype(du32)> d8;
+        const hn::Rebind<keel::u16, hn::Half<decltype(d8)>> d16;
+        const auto vones16 = hn::Set(d16, keel::u16{1u});
+        const auto v255_16 = hn::Set(d16, keel::u16{255u});
+        const auto vrep = hn::Set(du32, keel::u32{0x01010101u});
+        const auto v255_32 = hn::Set(du32, keel::u32{255u});
+        const auto vAlphaMask = hn::Set(du32, keel::u32{0xFF000000u});
+        for (; x + lanes <= x1; x += lanes) {
+            const auto vpos = hn::Add(hn::Set(di32, lutPos), vbaseStep);
+            const auto vidx = hn::ShiftRight<16>(hn::Clamp(vpos, vzero, vmax));
+            const auto vs32 = hn::GatherIndex(du32, fillLut, vidx);
+            if (hn::AllTrue(du32, hn::Eq(hn::And(vs32, vAlphaMask), vAlphaMask))) {
+                hn::StoreU(vs32, du32, row + x);
+            } else {
+                const auto sa32 = hn::ShiftRight<24>(vs32);
+                const auto invA8 = hn::BitCast(d8, hn::Mul(hn::Sub(v255_32, sa32), vrep));
+                const auto vd8 = hn::BitCast(d8, hn::LoadU(du32, row + x));
+                const auto vs8 = hn::BitCast(d8, vs32);
+                const auto pLo = hn::Mul(hn::PromoteLowerTo(d16, vd8), hn::PromoteLowerTo(d16, invA8));
+                const auto pHi = hn::Mul(hn::PromoteUpperTo(d16, vd8), hn::PromoteUpperTo(d16, invA8));
+                const auto dLo = hn::ShiftRight<8>(hn::Add(hn::Add(pLo, vones16), hn::ShiftRight<8>(pLo)));
+                const auto dHi = hn::ShiftRight<8>(hn::Add(hn::Add(pHi, vones16), hn::ShiftRight<8>(pHi)));
+                const auto oLo = hn::Min(v255_16, hn::Add(hn::PromoteLowerTo(d16, vs8), dLo));
+                const auto oHi = hn::Min(v255_16, hn::Add(hn::PromoteUpperTo(d16, vs8), dHi));
+                hn::StoreU(hn::BitCast(du32, hn::OrderedDemote2To(d8, oLo, oHi)), du32, row + x);
+            }
+            lutPos += lutStep * lanes;
+        }
+    }
+#endif
+    for (; x < x1; ++x) {
+        const keel::i32 idx = keel::clamp(lutPos, 0, maxLutFixed) >> 16;
+        const keel::u32 c = fillLut[keel::as<keel::usize>(idx)];
+        row[x] = allOpaque ? c : ScalarBlendSrcOver(row[x], c);
+        lutPos += lutStep;
+    }
+}
+
+void ShadeRadialGradientCoreRowImpl(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::f32 startNx,
+    keel::f32 invRx,
+    keel::f32 nySq,
+    keel::f32 lutScaleF,
+    keel::i32 maxLutIdx,
+    const keel::u32* fillLut,
+    bool allOpaque
+) {
+    if (!row || !fillLut || x0 >= x1) return;
+    keel::i32 x = x0;
+    keel::f32 nx = startNx;
+#if HWY_TARGET != HWY_SCALAR
+    const hn::ScalableTag<keel::f32> df;
+    const hn::Rebind<keel::i32, decltype(df)> di32;
+    const hn::Rebind<keel::u32, decltype(df)> du32;
+    const keel::i32 lanes = keel::as<keel::i32>(hn::Lanes(df));
+    const auto vinvRx = hn::Set(df, invRx);
+    const auto vnySq = hn::Set(df, nySq);
+    const auto vlutScale = hn::Set(df, lutScaleF);
+    const auto vzeroI = hn::Zero(di32);
+    const auto vmaxIdx = hn::Set(di32, maxLutIdx);
+    const auto viota = hn::ConvertTo(df, hn::Iota(di32, 0));
+    const auto vstepOffset = hn::Mul(viota, vinvRx);
+    const auto vlaneStep = invRx * keel::as<keel::f32>(lanes);
+
+    if (allOpaque) {
+        for (; x + lanes <= x1; x += lanes) {
+            const auto vnx = hn::Add(hn::Set(df, nx), vstepOffset);
+            const auto vt = hn::Sqrt(hn::MulAdd(vnx, vnx, vnySq));
+            const auto vidx = hn::Clamp(hn::NearestInt(hn::Mul(vt, vlutScale)), vzeroI, vmaxIdx);
+            hn::StoreU(hn::GatherIndex(du32, fillLut, vidx), du32, row + x);
+            nx += vlaneStep;
+        }
+    } else {
+        const hn::Repartition<keel::u8, decltype(du32)> d8;
+        const hn::Rebind<keel::u16, hn::Half<decltype(d8)>> d16;
+        const auto vones16 = hn::Set(d16, keel::u16{1u});
+        const auto v255_16 = hn::Set(d16, keel::u16{255u});
+        const auto vrep = hn::Set(du32, keel::u32{0x01010101u});
+        const auto v255_32 = hn::Set(du32, keel::u32{255u});
+        const auto vAlphaMask = hn::Set(du32, keel::u32{0xFF000000u});
+        for (; x + lanes <= x1; x += lanes) {
+            const auto vnx = hn::Add(hn::Set(df, nx), vstepOffset);
+            const auto vt = hn::Sqrt(hn::MulAdd(vnx, vnx, vnySq));
+            const auto vidx = hn::Clamp(hn::NearestInt(hn::Mul(vt, vlutScale)), vzeroI, vmaxIdx);
+            const auto vs32 = hn::GatherIndex(du32, fillLut, vidx);
+            if (hn::AllTrue(du32, hn::Eq(hn::And(vs32, vAlphaMask), vAlphaMask))) {
+                hn::StoreU(vs32, du32, row + x);
+            } else {
+                const auto sa32 = hn::ShiftRight<24>(vs32);
+                const auto invA8 = hn::BitCast(d8, hn::Mul(hn::Sub(v255_32, sa32), vrep));
+                const auto vd8 = hn::BitCast(d8, hn::LoadU(du32, row + x));
+                const auto vs8 = hn::BitCast(d8, vs32);
+                const auto pLo = hn::Mul(hn::PromoteLowerTo(d16, vd8), hn::PromoteLowerTo(d16, invA8));
+                const auto pHi = hn::Mul(hn::PromoteUpperTo(d16, vd8), hn::PromoteUpperTo(d16, invA8));
+                const auto dLo = hn::ShiftRight<8>(hn::Add(hn::Add(pLo, vones16), hn::ShiftRight<8>(pLo)));
+                const auto dHi = hn::ShiftRight<8>(hn::Add(hn::Add(pHi, vones16), hn::ShiftRight<8>(pHi)));
+                const auto oLo = hn::Min(v255_16, hn::Add(hn::PromoteLowerTo(d16, vs8), dLo));
+                const auto oHi = hn::Min(v255_16, hn::Add(hn::PromoteUpperTo(d16, vs8), dHi));
+                hn::StoreU(hn::BitCast(du32, hn::OrderedDemote2To(d8, oLo, oHi)), du32, row + x);
+            }
+            nx += vlaneStep;
+        }
+    }
+#endif
+    for (; x < x1; ++x) {
+        const keel::f32 t = keel::sqrt(nx * nx + nySq);
+        const keel::i32 idx = keel::clamp(keel::round_i32(t * lutScaleF), 0, maxLutIdx);
+        const keel::u32 c = fillLut[keel::as<keel::usize>(idx)];
+        row[x] = allOpaque ? c : ScalarBlendSrcOver(row[x], c);
+        nx += invRx;
+    }
+}
+
+void RasterizeTriangle2DRowImpl(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::f32 py,
+    keel::f32 p0x, keel::f32 p0y,
+    keel::f32 p1x, keel::f32 p1y,
+    keel::f32 p2x, keel::f32 p2y,
+    keel::f32 invArea,
+    keel::f32 invE0, keel::f32 invE1, keel::f32 invE2,
+    bool solidColor,
+    keel::u32 solidPremul,
+    keel::f32 c0r, keel::f32 c0g, keel::f32 c0b, keel::f32 c0a,
+    keel::f32 c1r, keel::f32 c1g, keel::f32 c1b, keel::f32 c1a,
+    keel::f32 c2r, keel::f32 c2g, keel::f32 c2b, keel::f32 c2a
+) {
+    if (!row || x0 >= x1) return;
+    // Edge function matches sw_path.cpp: EdgeFn(a, b, p) = (px - ax)*(by - ay) - (py - ay)*(bx - ax)
+    const keel::f32 d0dx = (p2y - p1y);
+    const keel::f32 d1dx = (p0y - p2y);
+    const keel::f32 d2dx = (p1y - p0y);
+    const keel::f32 startPx = keel::as<keel::f32>(x0) + 0.5f;
+    keel::f32 w0 = (startPx - p1x) * (p2y - p1y) - (py - p1y) * (p2x - p1x);
+    keel::f32 w1 = (startPx - p2x) * (p0y - p2y) - (py - p2y) * (p0x - p2x);
+    keel::f32 w2 = (startPx - p0x) * (p1y - p0y) - (py - p0y) * (p1x - p0x);
+
+    keel::i32 x = x0;
+#if HWY_TARGET != HWY_SCALAR
+    const hn::ScalableTag<keel::f32> df;
+    const hn::Rebind<keel::u32, decltype(df)> du32;
+    const hn::Rebind<keel::i32, decltype(df)> di32;
+    const keel::i32 lanes = keel::as<keel::i32>(hn::Lanes(df));
+    const auto vzeroF = hn::Zero(df);
+    const auto voneF = hn::Set(df, 1.0f);
+    const auto vhalfF = hn::Set(df, 0.5f);
+    const auto vnegHalfF = hn::Set(df, -0.5f);
+    const auto v255F = hn::Set(df, 255.0f);
+    const auto vinvArea = hn::Set(df, invArea);
+    const auto vinvE0 = hn::Set(df, invE0);
+    const auto vinvE1 = hn::Set(df, invE1);
+    const auto vinvE2 = hn::Set(df, invE2);
+    const auto viota = hn::ConvertTo(df, hn::Iota(di32, 0));
+    const auto vw0Off = hn::Mul(viota, hn::Set(df, d0dx));
+    const auto vw1Off = hn::Mul(viota, hn::Set(df, d1dx));
+    const auto vw2Off = hn::Mul(viota, hn::Set(df, d2dx));
+    const auto w0StepL = d0dx * keel::as<keel::f32>(lanes);
+    const auto w1StepL = d1dx * keel::as<keel::f32>(lanes);
+    const auto w2StepL = d2dx * keel::as<keel::f32>(lanes);
+    const bool solidOpaque = solidColor && ((solidPremul >> 24u) == 255u);
+    const auto vSolid = hn::Set(du32, solidPremul);
+    const auto v255U = hn::Set(du32, keel::u32{255u});
+    const auto vzeroU = hn::Zero(du32);
+    const auto vinv255 = hn::Set(df, 1.0f / 255.0f);
+    const auto veps = hn::Set(df, 1e-5f);
+    const auto vc0r = hn::Set(df, c0r); const auto vc0g = hn::Set(df, c0g); const auto vc0b = hn::Set(df, c0b); const auto vc0a = hn::Set(df, c0a);
+    const auto vc1r = hn::Set(df, c1r); const auto vc1g = hn::Set(df, c1g); const auto vc1b = hn::Set(df, c1b); const auto vc1a = hn::Set(df, c1a);
+    const auto vc2r = hn::Set(df, c2r); const auto vc2g = hn::Set(df, c2g); const auto vc2b = hn::Set(df, c2b); const auto vc2a = hn::Set(df, c2a);
+
+    for (; x + lanes <= x1; x += lanes) {
+        const auto vw0 = hn::Add(hn::Set(df, w0), vw0Off);
+        const auto vw1 = hn::Add(hn::Set(df, w1), vw1Off);
+        const auto vw2 = hn::Add(hn::Set(df, w2), vw2Off);
+        const auto minD = hn::Min(hn::Mul(vw0, vinvE0), hn::Min(hn::Mul(vw1, vinvE1), hn::Mul(vw2, vinvE2)));
+        const auto active = hn::Gt(minD, vnegHalfF);
+        if (hn::AllFalse(df, active)) {
+            w0 += w0StepL;
+            w1 += w1StepL;
+            w2 += w2StepL;
+            continue;
+        }
+        const auto covF = hn::Clamp(hn::Add(minD, vhalfF), vzeroF, voneF);
+        const auto vcov = hn::BitCast(du32, hn::NearestInt(hn::Mul(covF, v255F)));
+        if (solidOpaque && hn::AllTrue(du32, hn::Eq(vcov, v255U))) {
+            hn::StoreU(vSolid, du32, row + x);
+        } else if (solidColor) {
+            keel::u32 covTmp[HWY_MAX_LANES_D(decltype(du32))];
+            hn::StoreU(vcov, du32, covTmp);
+            for (keel::i32 k = 0; k < lanes; ++k) {
+                const keel::u32 cov = covTmp[k];
+                if (cov == 0u) continue;
+                const keel::u32 src = (cov == 255u) ? solidPremul : ScalarScalePremul(solidPremul, cov);
+                row[x + k] = ((src >> 24u) == 255u) ? src : ScalarBlendSrcOver(row[x + k], src);
+            }
+        } else {
+            const auto b0 = hn::Clamp(hn::Mul(vw0, vinvArea), vzeroF, voneF);
+            const auto b1 = hn::Clamp(hn::Mul(vw1, vinvArea), vzeroF, voneF);
+            const auto b2 = hn::Clamp(hn::Mul(vw2, vinvArea), vzeroF, voneF);
+            const auto invSum = hn::Div(voneF, hn::Max(veps, hn::Add(hn::Add(b0, b1), b2)));
+            const auto n0 = hn::Mul(b0, invSum);
+            const auto n1 = hn::Mul(b1, invSum);
+            const auto n2 = hn::Mul(b2, invSum);
+            const auto rU = hn::BitCast(du32, hn::NearestInt(hn::Clamp(hn::MulAdd(n2, vc2r, hn::MulAdd(n1, vc1r, hn::Mul(n0, vc0r))), vzeroF, v255F)));
+            const auto gU = hn::BitCast(du32, hn::NearestInt(hn::Clamp(hn::MulAdd(n2, vc2g, hn::MulAdd(n1, vc1g, hn::Mul(n0, vc0g))), vzeroF, v255F)));
+            const auto bU = hn::BitCast(du32, hn::NearestInt(hn::Clamp(hn::MulAdd(n2, vc2b, hn::MulAdd(n1, vc1b, hn::Mul(n0, vc0b))), vzeroF, v255F)));
+            const auto aU = hn::BitCast(du32, hn::NearestInt(hn::Clamp(hn::MulAdd(n2, vc2a, hn::MulAdd(n1, vc1a, hn::Mul(n0, vc0a))), vzeroF, v255F)));
+            keel::u32 covTmp[HWY_MAX_LANES_D(decltype(du32))];
+            keel::u32 rTmp[HWY_MAX_LANES_D(decltype(du32))];
+            keel::u32 gTmp[HWY_MAX_LANES_D(decltype(du32))];
+            keel::u32 bTmp[HWY_MAX_LANES_D(decltype(du32))];
+            keel::u32 aTmp[HWY_MAX_LANES_D(decltype(du32))];
+            hn::StoreU(vcov, du32, covTmp);
+            hn::StoreU(rU, du32, rTmp);
+            hn::StoreU(gU, du32, gTmp);
+            hn::StoreU(bU, du32, bTmp);
+            hn::StoreU(aU, du32, aTmp);
+            keel::unused(vzeroU, vinv255);
+            for (keel::i32 k = 0; k < lanes; ++k) {
+                const keel::u32 cov = covTmp[k];
+                const keel::u32 a = aTmp[k];
+                if (cov == 0u || a == 0u) continue;
+                const keel::u32 pr = (rTmp[k] * a + 127u) / 255u;
+                const keel::u32 pg = (gTmp[k] * a + 127u) / 255u;
+                const keel::u32 pb = (bTmp[k] * a + 127u) / 255u;
+                const keel::u32 packed = (a << 24u) | (pb << 16u) | (pg << 8u) | pr;
+                const keel::u32 src = (cov == 255u) ? packed : ScalarScalePremul(packed, cov);
+                row[x + k] = ((src >> 24u) == 255u) ? src : ScalarBlendSrcOver(row[x + k], src);
+            }
+        }
+        w0 += w0StepL;
+        w1 += w1StepL;
+        w2 += w2StepL;
+    }
+#endif
+    for (; x < x1; ++x) {
+        const keel::f32 minD = keel::min(w0 * invE0, keel::min(w1 * invE1, w2 * invE2));
+        if (minD > -0.5f) {
+            const keel::u32 cov = keel::as<keel::u32>(keel::round_i32(keel::clamp(minD + 0.5f, 0.0f, 1.0f) * 255.0f));
+            if (cov > 0u) {
+                if (solidColor) {
+                    const keel::u32 src = (cov == 255u) ? solidPremul : ScalarScalePremul(solidPremul, cov);
+                    row[x] = ((src >> 24u) == 255u) ? src : ScalarBlendSrcOver(row[x], src);
+                } else {
+                    const keel::f32 b0 = keel::clamp(w0 * invArea, 0.0f, 1.0f);
+                    const keel::f32 b1 = keel::clamp(w1 * invArea, 0.0f, 1.0f);
+                    const keel::f32 b2 = keel::clamp(w2 * invArea, 0.0f, 1.0f);
+                    const keel::f32 invSum = 1.0f / keel::max(1e-5f, b0 + b1 + b2);
+                    const keel::f32 n0 = b0 * invSum;
+                    const keel::f32 n1 = b1 * invSum;
+                    const keel::f32 n2 = b2 * invSum;
+                    const keel::u32 r = keel::as<keel::u32>(keel::clamp(keel::round_i32(n0 * c0r + n1 * c1r + n2 * c2r), 0, 255));
+                    const keel::u32 g = keel::as<keel::u32>(keel::clamp(keel::round_i32(n0 * c0g + n1 * c1g + n2 * c2g), 0, 255));
+                    const keel::u32 b = keel::as<keel::u32>(keel::clamp(keel::round_i32(n0 * c0b + n1 * c1b + n2 * c2b), 0, 255));
+                    const keel::u32 a = keel::as<keel::u32>(keel::clamp(keel::round_i32(n0 * c0a + n1 * c1a + n2 * c2a), 0, 255));
+                    if (a > 0u) {
+                        const keel::u32 pr = (r * a + 127u) / 255u;
+                        const keel::u32 pg = (g * a + 127u) / 255u;
+                        const keel::u32 pb = (b * a + 127u) / 255u;
+                        const keel::u32 packed = (a << 24u) | (pb << 16u) | (pg << 8u) | pr;
+                        const keel::u32 src = (cov == 255u) ? packed : ScalarScalePremul(packed, cov);
+                        row[x] = ((src >> 24u) == 255u) ? src : ScalarBlendSrcOver(row[x], src);
+                    }
+                }
+            }
+        }
+        w0 += d0dx;
+        w1 += d1dx;
+        w2 += d2dx;
+    }
+}
+
 } // namespace guikit::sw::detail::HWY_NAMESPACE
 HWY_AFTER_NAMESPACE();
 
@@ -688,6 +994,9 @@ HWY_EXPORT(BlitDataFieldRowImpl);
 HWY_EXPORT(PremultiplyRowAbgrImpl);
 HWY_EXPORT(ScaleAndBlitSpanPremulImpl);
 HWY_EXPORT(BlitBilinearPremulRowImpl);
+HWY_EXPORT(ShadeLinearGradientCoreRowImpl);
+HWY_EXPORT(ShadeRadialGradientCoreRowImpl);
+HWY_EXPORT(RasterizeTriangle2DRowImpl);
 } // namespace
 
 void WarmupSimdDispatchHwy() noexcept {
@@ -793,6 +1102,61 @@ void BlitBilinearPremulRowHwy(
 ) noexcept {
     HWY_DYNAMIC_DISPATCH(BlitBilinearPremulRowImpl)(
         dstRow, x0, x1, row0, row1, srcW, destX, invDestW, wy1_256, opacity, srcAllOpaque
+    );
+}
+
+void ShadeLinearGradientCoreRowHwy(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::i32 lutPos,
+    keel::i32 lutStep,
+    keel::i32 maxLutFixed,
+    const keel::u32* fillLut,
+    bool allOpaque
+) noexcept {
+    HWY_DYNAMIC_DISPATCH(ShadeLinearGradientCoreRowImpl)(
+        row, x0, x1, lutPos, lutStep, maxLutFixed, fillLut, allOpaque
+    );
+}
+
+void ShadeRadialGradientCoreRowHwy(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::f32 startNx,
+    keel::f32 invRx,
+    keel::f32 nySq,
+    keel::f32 lutScaleF,
+    keel::i32 maxLutIdx,
+    const keel::u32* fillLut,
+    bool allOpaque
+) noexcept {
+    HWY_DYNAMIC_DISPATCH(ShadeRadialGradientCoreRowImpl)(
+        row, x0, x1, startNx, invRx, nySq, lutScaleF, maxLutIdx, fillLut, allOpaque
+    );
+}
+
+void RasterizeTriangle2DRowHwy(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::f32 py,
+    keel::f32 p0x, keel::f32 p0y,
+    keel::f32 p1x, keel::f32 p1y,
+    keel::f32 p2x, keel::f32 p2y,
+    keel::f32 invArea,
+    keel::f32 invE0, keel::f32 invE1, keel::f32 invE2,
+    bool solidColor,
+    keel::u32 solidPremul,
+    keel::f32 c0r, keel::f32 c0g, keel::f32 c0b, keel::f32 c0a,
+    keel::f32 c1r, keel::f32 c1g, keel::f32 c1b, keel::f32 c1a,
+    keel::f32 c2r, keel::f32 c2g, keel::f32 c2b, keel::f32 c2a
+) noexcept {
+    HWY_DYNAMIC_DISPATCH(RasterizeTriangle2DRowImpl)(
+        row, x0, x1, py, p0x, p0y, p1x, p1y, p2x, p2y,
+        invArea, invE0, invE1, invE2, solidColor, solidPremul,
+        c0r, c0g, c0b, c0a, c1r, c1g, c1b, c1a, c2r, c2g, c2b, c2a
     );
 }
 

@@ -315,6 +315,28 @@ void SwCanvas::DrawPath(const VectorPath& path, const PathPaint& paint) {
     if (!doFill && !doStroke) return;
 
     const Transform2D xform = m_impl->ActiveTransform();
+    const auto& preClip = m_impl->ActiveClipRef();
+    if (!path.points.empty()) {
+        keel::f32 minX = path.points[0].x;
+        keel::f32 maxX = minX;
+        keel::f32 minY = path.points[0].y;
+        keel::f32 maxY = minY;
+        for (keel::usize i = 1u; i < path.points.size(); ++i) {
+            minX = keel::min(minX, path.points[i].x);
+            maxX = keel::max(maxX, path.points[i].x);
+            minY = keel::min(minY, path.points[i].y);
+            maxY = keel::max(maxY, path.points[i].y);
+        }
+        const keel::f32 padPx = (doStroke ? paint.strokeWidthPx * 0.5f * xform.scale : 0.0f) + 3.0f;
+        const Vec2 pMin = xform.Apply(Vec2{minX, minY});
+        const Vec2 pMax = xform.Apply(Vec2{maxX, maxY});
+        if (pMax.y + padPx < keel::as<keel::f32>(preClip.scissor.y0) ||
+            pMin.y - padPx >= keel::as<keel::f32>(preClip.scissor.y1) ||
+            pMax.x + padPx < keel::as<keel::f32>(preClip.scissor.x0) ||
+            pMin.x - padPx >= keel::as<keel::f32>(preClip.scissor.x1)) {
+            return;
+        }
+    }
     m_impl->pathPts.clear();
     m_impl->pathSubpaths.clear();
 
@@ -448,10 +470,27 @@ void SwCanvas::Impl::RasterizeTriangleGouraud(
     const bool solidColor = (c0 == c1 && c1 == c2);
     const keel::u32 solidPremul = solidColor ? detail::PremultiplyColor(c0) : 0u;
     const bool useDepthBuf = withDepth && depthBuffer.size() >= keel::as<keel::usize>(width) * height;
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+    const bool useHwy2D = !useDepthBuf && !clip.HasRoundedClip();
+#endif
 
     for (keel::i32 y = y0; y < y1; ++y) {
         const keel::f32 py = keel::as<keel::f32>(y) + 0.5f;
         keel::u32* row = target + keel::as<keel::usize>(y) * stride;
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+        if (useHwy2D) {
+            detail::RasterizeTriangle2DRowHwy(
+                row, x0, x1, py,
+                p0.x, p0.y, p1.x, p1.y, p2.x, p2.y,
+                invArea, invE0, invE1, invE2,
+                solidColor, solidPremul,
+                keel::as<keel::f32>(c0.r), keel::as<keel::f32>(c0.g), keel::as<keel::f32>(c0.b), keel::as<keel::f32>(c0.a),
+                keel::as<keel::f32>(c1.r), keel::as<keel::f32>(c1.g), keel::as<keel::f32>(c1.b), keel::as<keel::f32>(c1.a),
+                keel::as<keel::f32>(c2.r), keel::as<keel::f32>(c2.g), keel::as<keel::f32>(c2.b), keel::as<keel::f32>(c2.a)
+            );
+            continue;
+        }
+#endif
         keel::f32* zRow = useDepthBuf ? (depthBuffer.data() + keel::as<keel::usize>(y) * width) : nullptr;
         for (keel::i32 x = x0; x < x1; ++x) {
             const keel::f32 px = keel::as<keel::f32>(x) + 0.5f;

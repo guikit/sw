@@ -23,6 +23,7 @@ struct CachedLayerEntry {
     keel::u32 widthPx{0u};
     keel::u32 heightPx{0u};
     keel::f32 scale{1.0f};
+    bool allOpaque{false};
     keel::u64 lastUsedFrame{0u};
     keel::Array<keel::u32> pixels;
 };
@@ -56,10 +57,16 @@ struct PathEdge {
     keel::f32 dir{1.0f};
 };
 
+struct DeferredCmdInterval {
+    keel::i32 y0{0};
+    keel::i32 y1{0};
+    bool isStateCmd{false};
+};
+
 struct SwCanvas::Impl {
-    static constexpr keel::usize kMaxCachedLayers = 24u;
-    static constexpr keel::usize kMaxCachedLayerBytes = 24u * 1024u * 1024u;
-    static constexpr keel::usize kMaxCachedPixels = 32u;
+    static constexpr keel::usize kMaxCachedLayers = 64u;
+    static constexpr keel::usize kMaxCachedLayerBytes = 64u * 1024u * 1024u;
+    static constexpr keel::usize kMaxCachedPixels = 96u;
     static constexpr keel::usize kMaxCachedPixelBytes = 64u * 1024u * 1024u;
 
     keel::u32* target{nullptr};
@@ -101,6 +108,9 @@ struct SwCanvas::Impl {
     // Deferred DrawList & SMP tile-band state
     DrawList deferredList{};
     keel::Arena deferredGpuArena{4096};
+    keel::Array<DeferredCmdInterval> deferredIntervals{};
+    keel::Array<keel::u8> tileHasWorkScratch{};
+    VectorPath replayScratchPath{};
     bool recording{false};
     bool replayingTile{false};
     keel::f32 frameStartScale{1.0f};

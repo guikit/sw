@@ -615,6 +615,80 @@ void TestFullContextFrame() {
     Check(nonZero > 1000u, "Full Context frame renders rich UI pixels");
 }
 
+void TestScaledCachedLayerAndSparseSmp() {
+    Surface sRef(256u, 320u);
+    Surface sPar(256u, 320u);
+
+    auto drawScene = [&](guikit::sw::SwCanvas& c, keel::u64 layerKey) {
+        c.Begin(256u, 320u, 1.0f);
+        c.Clear(Color(18, 22, 30, 255));
+
+        if (!c.IsCachedLayerValidScaled(layerKey, 42u)) {
+            guikit::DrawList layer;
+            layer.PushRect(Rect(0.0f, 0.0f, 64.0f, 48.0f), Color(20, 120, 220, 255));
+            layer.PushRoundRect(Rect(8.0f, 8.0f, 48.0f, 32.0f), 6.0f, Color(240, 180, 40, 255));
+            Check(c.BakeCachedLayer(layerKey, 42u, Vec2{64.0f, 48.0f}, layer),
+                  "BakeCachedLayer succeeds for scaled layer test");
+        }
+        keel::u32 bw = 0u, bh = 0u;
+        Check(c.IsCachedLayerValidScaled(layerKey, 42u, &bw, &bh) && bw == 64u && bh == 48u,
+              "IsCachedLayerValidScaled reports baked dimensions");
+        Check(c.DrawCachedLayerScaled(layerKey, 42u, Rect(16.0f, 16.0f, 96.0f, 72.0f), 1.75f),
+              "DrawCachedLayerScaled succeeds within maxScaleRatio");
+        Check(!c.DrawCachedLayerScaled(layerKey, 42u, Rect(16.0f, 16.0f, 200.0f, 150.0f), 1.75f),
+              "DrawCachedLayerScaled rejects stretch beyond maxScaleRatio");
+
+        // Linear & radial gradients + Gouraud triangles + sparse paths & text in disjoint Y bands
+        const Gradient linGrad = Gradient::Linear(Color(220, 60, 60, 255), Color(40, 180, 240, 255), 90.0f);
+        c.DrawGradientRoundRect(Rect(20.0f, 140.0f, 180.0f, 40.0f), 8.0f, linGrad);
+
+        const Gradient radGrad = Gradient::Radial(Color(255, 255, 200, 220), Color(20, 40, 120, 0));
+        c.DrawGradientRoundRect(Rect(20.0f, 200.0f, 120.0f, 50.0f), 10.0f, radGrad);
+
+        guikit::ColoredVertex2D tri[3] = {
+            {{160.0f, 200.0f}, Color(255, 80, 80, 255)},
+            {{240.0f, 210.0f}, Color(80, 255, 80, 255)},
+            {{190.0f, 255.0f}, Color(80, 80, 255, 255)}
+        };
+        c.DrawTriangles(tri);
+
+        guikit::VectorPath p;
+        p.MoveTo({10.0f, 280.0f});
+        p.LineTo({120.0f, 270.0f});
+        p.LineTo({220.0f, 305.0f});
+        p.Close();
+        guikit::PathPaint pp{};
+        pp.fillColor = Color(90, 200, 140, 200);
+        pp.renderFill = true;
+        c.DrawPath(p, pp);
+
+        for (keel::u32 i = 0u; i < 6u; ++i) {
+            c.DrawText("Band", Vec2{180.0f, 20.0f + keel::as<keel::f32>(i) * 48.0f}, 14.0f, Color(235, 240, 245, 255));
+        }
+        // Out-of-bounds text should be safely clipped pre-mutex
+        c.DrawText("Off", Vec2{10.0f, 900.0f}, 14.0f, Color(255, 255, 255, 255));
+        c.End();
+    };
+
+    guikit::sw::SwCanvas cRef(true);
+    cRef.SetTarget(sRef.pixels.data(), sRef.w, sRef.h, sRef.w);
+    drawScene(cRef, 0xCAFEBABE11ULL);
+
+    auto parExec = [](keel::u32 tileCount, void*, void(*body)(keel::u32, void*), void* bodyCtx) {
+        for (keel::u32 t = 0u; t < tileCount; ++t) body(t, bodyCtx);
+    };
+    guikit::sw::SwCanvas cPar(true);
+    cPar.SetTarget(sPar.pixels.data(), sPar.w, sPar.h, sPar.w);
+    cPar.SetParallelExecutor(parExec, nullptr, 4u);
+    drawScene(cPar, 0xCAFEBABE22ULL);
+
+    keel::u32 diffPixels = 0u;
+    for (keel::usize i = 0u; i < sRef.pixels.size(); ++i) {
+        if (sRef.pixels[i] != sPar.pixels[i]) ++diffPixels;
+    }
+    Check(diffPixels == 0u, "Sparse Y-band SMP culling matches single-threaded render bit-for-bit");
+}
+
 } // namespace
 
 int main() {
@@ -627,6 +701,7 @@ int main() {
     TestTextAndImageAndRetainedAndShaderPass();
     TestMultiTileParallelEquivalence();
     TestHighwaySimdParity();
+    TestScaledCachedLayerAndSparseSmp();
     TestFullContextFrame();
 
     if (g_failures == 0) {

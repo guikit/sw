@@ -79,6 +79,344 @@ private:
     keel::Mutex* m_mu{nullptr};
 };
 
+void ComputeDeferredYIntervals(
+    const DrawList& list,
+    keel::u32 canvasW,
+    keel::u32 canvasH,
+    keel::f32 startScale,
+    keel::Array<DeferredCmdInterval>& outIntervals
+) {
+    const auto cmds = list.Commands();
+    outIntervals.clear();
+    outIntervals.reserve(cmds.size());
+
+    keel::SmallArray<Transform2D, 16> xfStack;
+    keel::SmallArray<detail::ScissorRect, 24> scStack;
+    xfStack.push_back(Transform2D{startScale, Vec2{0.0f, 0.0f}});
+    scStack.push_back(detail::ScissorRect{0, 0, keel::as<keel::i32>(canvasW), keel::as<keel::i32>(canvasH)});
+
+    auto toPxY = [&](keel::f32 ly) noexcept -> keel::f32 {
+        return xfStack.back().Apply(Vec2{0.0f, ly}).y;
+    };
+    auto clampY = [&](keel::f32 py0, keel::f32 py1, DeferredCmdInterval& iv) noexcept {
+        const auto& sc = scStack.back();
+        if (sc.x0 >= sc.x1 || sc.y0 >= sc.y1) {
+            iv.y0 = 0;
+            iv.y1 = 0;
+            return;
+        }
+        iv.y0 = keel::max(sc.y0, keel::floor_i32(py0));
+        iv.y1 = keel::min(sc.y1, keel::ceil_i32(py1));
+    };
+
+    for (const DrawCommand& cmd : cmds) {
+        DeferredCmdInterval iv{};
+        const Transform2D xf = xfStack.back();
+        const auto& sc = scStack.back();
+        switch (cmd.type) {
+            case DrawCommandType::PushTransform:
+                xfStack.push_back(xf.Then(Transform2D{cmd.p0, Vec2{cmd.p1, cmd.p2}}));
+                iv.isStateCmd = true;
+                break;
+            case DrawCommandType::PopTransform:
+                if (xfStack.size() > 1u) xfStack.pop_back();
+                iv.isStateCmd = true;
+                break;
+            case DrawCommandType::PushClip: {
+                const Vec2 p0 = xf.Apply(Vec2{cmd.rect.x, cmd.rect.y});
+                const detail::ScissorRect add{
+                    keel::floor_i32(p0.x),
+                    keel::floor_i32(p0.y),
+                    keel::ceil_i32(p0.x + cmd.rect.w * xf.scale),
+                    keel::ceil_i32(p0.y + cmd.rect.h * xf.scale)
+                };
+                scStack.push_back(sc.Intersect(add));
+                iv.isStateCmd = true;
+                break;
+            }
+            case DrawCommandType::PopClip:
+                if (scStack.size() > 1u) scStack.pop_back();
+                iv.isStateCmd = true;
+                break;
+            case DrawCommandType::Clear:
+                if (cmd.flag) {
+                    const keel::f32 py0 = toPxY(cmd.rect.y);
+                    clampY(py0, py0 + cmd.rect.h * xf.scale, iv);
+                } else {
+                    iv.y0 = sc.y0;
+                    iv.y1 = sc.y1;
+                }
+                break;
+            case DrawCommandType::DrawRect:
+            case DrawCommandType::DrawGlassRect:
+            case DrawCommandType::DrawImage:
+            case DrawCommandType::DrawImageMask:
+            case DrawCommandType::DrawPixels:
+            case DrawCommandType::DrawCachedPixels:
+            case DrawCommandType::DrawTexture:
+            case DrawCommandType::DrawCachedLayer: {
+                const keel::f32 py0 = toPxY(cmd.rect.y);
+                clampY(py0 - 2.0f, py0 + cmd.rect.h * xf.scale + 2.0f, iv);
+                break;
+            }
+            case DrawCommandType::DrawRoundRect:
+            case DrawCommandType::DrawGradientRoundRect: {
+                const keel::f32 pad = keel::max(0.0f, cmd.p1) * xf.scale + 2.0f;
+                const keel::f32 py0 = toPxY(cmd.rect.y);
+                clampY(py0 - pad, py0 + cmd.rect.h * xf.scale + pad, iv);
+                break;
+            }
+            case DrawCommandType::DrawShadow: {
+                const keel::f32 spread = cmd.auxRect.x;
+                const keel::f32 blurPad = keel::max(0.0f, cmd.p1) * 1.5f * xf.scale + 2.0f;
+                const keel::f32 py0 = toPxY(cmd.rect.y + cmd.p3 - spread);
+                const keel::f32 ph = (cmd.rect.h + spread * 2.0f) * xf.scale;
+                clampY(py0 - blurPad, py0 + ph + blurPad, iv);
+                break;
+            }
+            case DrawCommandType::DrawLine: {
+                const keel::f32 pad = keel::max(0.5f, cmd.p0 * 0.5f) * xf.scale + 2.0f;
+                const keel::f32 minY = toPxY(keel::min(cmd.rect.y, cmd.rect.h));
+                const keel::f32 maxY = toPxY(keel::max(cmd.rect.y, cmd.rect.h));
+                clampY(minY - pad, maxY + pad, iv);
+                break;
+            }
+            case DrawCommandType::DrawArc: {
+                const keel::f32 r = (cmd.rect.w + keel::max(0.0f, cmd.rect.h) * 0.5f) * xf.scale + 2.0f;
+                const keel::f32 cy = toPxY(cmd.rect.y);
+                clampY(cy - r, cy + r, iv);
+                break;
+            }
+            case DrawCommandType::DrawTriangle: {
+                const keel::f32 pad = keel::max(0.0f, cmd.p0) * xf.scale + 2.0f;
+                const keel::f32 minY = toPxY(keel::min(cmd.rect.y, keel::min(cmd.rect.h, cmd.auxRect.y)));
+                const keel::f32 maxY = toPxY(keel::max(cmd.rect.y, keel::max(cmd.rect.h, cmd.auxRect.y)));
+                clampY(minY - pad, maxY + pad, iv);
+                break;
+            }
+            case DrawCommandType::DrawTriangles: {
+                if (const auto* payload = static_cast<const DrawTrianglesPayload*>(cmd.payload);
+                    payload && !payload->vertices.empty()) {
+                    keel::f32 minY = payload->vertices[0].pos.y;
+                    keel::f32 maxY = minY;
+                    for (keel::usize i = 1u; i < payload->vertices.size(); ++i) {
+                        const keel::f32 vy = payload->vertices[i].pos.y;
+                        minY = keel::min(minY, vy);
+                        maxY = keel::max(maxY, vy);
+                    }
+                    clampY(toPxY(minY) - 2.0f, toPxY(maxY) + 2.0f, iv);
+                }
+                break;
+            }
+            case DrawCommandType::DrawPath: {
+                if (const auto* payload = static_cast<const DrawPathPayload*>(cmd.payload);
+                    payload && !payload->points.empty()) {
+                    keel::f32 minY = payload->points[0].y;
+                    keel::f32 maxY = minY;
+                    for (keel::usize i = 1u; i < payload->points.size(); ++i) {
+                        const keel::f32 vy = payload->points[i].y;
+                        minY = keel::min(minY, vy);
+                        maxY = keel::max(maxY, vy);
+                    }
+                    const keel::f32 pad = (payload->paint.renderStroke ? payload->paint.strokeWidthPx * 0.5f * xf.scale : 0.0f) + 3.0f;
+                    clampY(toPxY(minY) - pad, toPxY(maxY) + pad, iv);
+                }
+                break;
+            }
+            case DrawCommandType::DrawText:
+            case DrawCommandType::DrawTextStyled: {
+                const bool rotated = (cmd.type == DrawCommandType::DrawTextStyled) && (keel::abs(cmd.p1) >= 0.05f);
+                bool multiline = false;
+                for (keel::usize i = 0u; i < cmd.text.size(); ++i) {
+                    if (cmd.text[i] == '\n') {
+                        multiline = true;
+                        break;
+                    }
+                }
+                if (rotated || multiline) {
+                    iv.y0 = sc.y0;
+                    iv.y1 = sc.y1;
+                } else {
+                    const keel::f32 py = toPxY(cmd.rect.y);
+                    const keel::f32 fsPx = cmd.p0 * xf.scale;
+                    clampY(py - fsPx * 0.5f - 4.0f, py + fsPx * 2.2f + 4.0f, iv);
+                }
+                break;
+            }
+            case DrawCommandType::DrawTextBox:
+            case DrawCommandType::DrawTextBoxStyled: {
+                const keel::f32 fsPx = cmd.p0 * xf.scale;
+                const keel::f32 pad = keel::max(6.0f, fsPx * 0.75f);
+                const keel::f32 py0 = toPxY(cmd.rect.y);
+                clampY(py0 - pad, py0 + cmd.rect.h * xf.scale + pad, iv);
+                break;
+            }
+            case DrawCommandType::DrawScene3D: {
+                if (const auto* payload = static_cast<const DrawScene3DPayload*>(cmd.payload)) {
+                    const Rect& vr = payload->desc.viewportRect;
+                    const keel::f32 py0 = toPxY(vr.y);
+                    clampY(py0 - 2.0f, py0 + vr.h * xf.scale + 2.0f, iv);
+                }
+                break;
+            }
+            case DrawCommandType::DrawGpuShaderPass: {
+                if (const auto* payload = static_cast<const DrawGpuPassPayload*>(cmd.payload)) {
+                    const Rect& pr = payload->desc.plotRect;
+                    const keel::f32 py0 = toPxY(pr.y);
+                    clampY(py0 - 2.0f, py0 + pr.h * xf.scale + 2.0f, iv);
+                }
+                break;
+            }
+        }
+        outIntervals.push_back(iv);
+    }
+}
+
+void ReplayTileCommands(
+    ICanvas& target,
+    const DrawList& list,
+    const DeferredCmdInterval* intervals,
+    keel::i32 tileY0,
+    keel::i32 tileY1,
+    VectorPath& scratchPath
+) {
+    const auto cmds = list.Commands();
+    const ICanvas::ScopedDefaultFont regFontScope(&target, FontStyle::Regular);
+    for (keel::usize i = 0u; i < cmds.size(); ++i) {
+        const DeferredCmdInterval& iv = intervals[i];
+        if (!iv.isStateCmd && (iv.y1 <= tileY0 || iv.y0 >= tileY1)) {
+            continue;
+        }
+        const DrawCommand& cmd = cmds[i];
+        switch (cmd.type) {
+            case DrawCommandType::Clear:
+                target.Clear(cmd.color, cmd.flag ? keel::Optional<Rect>(cmd.rect) : keel::kNullOpt);
+                break;
+            case DrawCommandType::PushClip:
+                if (cmd.p0 > 0.0f) {
+                    target.PushRoundedClip(cmd.rect, cmd.p0);
+                } else {
+                    target.PushClip(cmd.rect);
+                }
+                break;
+            case DrawCommandType::PopClip:
+                target.PopClip();
+                break;
+            case DrawCommandType::PushTransform:
+                target.PushTransform(Transform2D{cmd.p0, Vec2{cmd.p1, cmd.p2}});
+                break;
+            case DrawCommandType::PopTransform:
+                target.PopTransform();
+                break;
+            case DrawCommandType::DrawRect:
+                target.DrawRect(cmd.rect, cmd.color);
+                break;
+            case DrawCommandType::DrawRoundRect:
+                target.DrawRoundRect(cmd.rect, cmd.p0, cmd.color, cmd.strokeColor, cmd.p1);
+                break;
+            case DrawCommandType::DrawShadow:
+                target.DrawShadow(cmd.rect, cmd.p0, cmd.p1, Vec2{cmd.p2, cmd.p3}, cmd.color, cmd.auxRect.x);
+                break;
+            case DrawCommandType::DrawGlassRect:
+                if (const auto* gp = static_cast<const GlassParams*>(cmd.payload)) {
+                    target.DrawGlassRect(cmd.rect, cmd.p0, *gp);
+                }
+                break;
+            case DrawCommandType::DrawGradientRoundRect:
+                if (const auto* gp = static_cast<const DrawGradientPayload*>(cmd.payload)) {
+                    target.DrawGradientRoundRect(
+                        cmd.rect, cmd.p0, gp->fill, cmd.strokeColor, cmd.p1,
+                        gp->hasStrokeGradient ? &gp->strokeGradient : nullptr
+                    );
+                }
+                break;
+            case DrawCommandType::DrawText:
+                target.DrawText(cmd.text, Vec2{cmd.rect.x, cmd.rect.y}, cmd.p0, cmd.color);
+                break;
+            case DrawCommandType::DrawTextStyled:
+                target.DrawTextStyled(cmd.text, Vec2{cmd.rect.x, cmd.rect.y}, cmd.p0, cmd.color, cmd.fontStyle, cmd.p1);
+                break;
+            case DrawCommandType::DrawTextBox:
+                target.DrawTextBox(cmd.text, cmd.rect, cmd.p0, cmd.color, cmd.p1, cmd.p2);
+                break;
+            case DrawCommandType::DrawTextBoxStyled:
+                target.DrawTextBoxStyled(cmd.text, cmd.rect, cmd.p0, cmd.color, cmd.fontStyle, cmd.p1, cmd.p2);
+                break;
+            case DrawCommandType::DrawLine:
+                target.DrawLine(Vec2{cmd.rect.x, cmd.rect.y}, Vec2{cmd.rect.w, cmd.rect.h}, cmd.color, cmd.p0);
+                break;
+            case DrawCommandType::DrawArc:
+                target.DrawArc(Vec2{cmd.rect.x, cmd.rect.y}, cmd.rect.w, cmd.p0, cmd.p1, cmd.color, cmd.rect.h, cmd.flag);
+                break;
+            case DrawCommandType::DrawTriangle:
+                target.DrawTriangle(
+                    Vec2{cmd.rect.x, cmd.rect.y},
+                    Vec2{cmd.rect.w, cmd.rect.h},
+                    Vec2{cmd.auxRect.x, cmd.auxRect.y},
+                    cmd.color, cmd.strokeColor, cmd.p0
+                );
+                break;
+            case DrawCommandType::DrawTriangles:
+                if (const auto* payload = static_cast<const DrawTrianglesPayload*>(cmd.payload)) {
+                    target.DrawTriangles(payload->vertices);
+                }
+                break;
+            case DrawCommandType::DrawScene3D:
+                if (const auto* payload = static_cast<const DrawScene3DPayload*>(cmd.payload)) {
+                    target.DrawScene3D(payload->desc);
+                }
+                break;
+            case DrawCommandType::DrawCachedLayer:
+                if (const auto* payload = static_cast<const DrawCachedLayerPayload*>(cmd.payload)) {
+                    if (auto* lc = target.QueryRetainedLayerCanvas()) {
+                        if (payload->maxScaleRatio > 1.0f) {
+                            keel::discard(lc->DrawCachedLayerScaled(payload->layerKey, payload->stateHash, cmd.rect, payload->maxScaleRatio));
+                        } else {
+                            keel::discard(lc->DrawCachedLayer(payload->layerKey, payload->stateHash, cmd.rect));
+                        }
+                    }
+                }
+                break;
+            case DrawCommandType::DrawPath:
+                if (const auto* payload = static_cast<const DrawPathPayload*>(cmd.payload)) {
+                    scratchPath.Clear();
+                    scratchPath.verbs.resize(payload->verbs.size());
+                    scratchPath.points.resize(payload->points.size());
+                    if (!payload->verbs.empty()) {
+                        keel::mem_copy(scratchPath.verbs.data(), payload->verbs.data(), payload->verbs.size() * sizeof(PathVerb));
+                    }
+                    if (!payload->points.empty()) {
+                        keel::mem_copy(scratchPath.points.data(), payload->points.data(), payload->points.size() * sizeof(Vec2));
+                    }
+                    target.DrawPath(scratchPath, payload->paint);
+                }
+                break;
+            case DrawCommandType::DrawImage:
+                keel::discard(target.DrawImage(cmd.text, cmd.rect, cmd.p0, cmd.opacity));
+                break;
+            case DrawCommandType::DrawImageMask:
+                keel::discard(target.DrawImageMask(cmd.text, cmd.rect, cmd.color, cmd.p0));
+                break;
+            case DrawCommandType::DrawPixels:
+                keel::discard(target.DrawPixels(cmd.pixels, cmd.rect, cmd.p0, cmd.opacity));
+                break;
+            case DrawCommandType::DrawCachedPixels:
+                if (const auto* payload = static_cast<const DrawCachedPixelsPayload*>(cmd.payload)) {
+                    keel::discard(target.DrawCachedPixels(payload->cacheKey, payload->generation, cmd.pixels, cmd.rect, cmd.p0, cmd.opacity));
+                }
+                break;
+            case DrawCommandType::DrawTexture:
+                target.DrawTexture(cmd.handle, cmd.rect, cmd.flag ? keel::Optional<Rect>(cmd.auxRect) : keel::kNullOpt, cmd.color);
+                break;
+            case DrawCommandType::DrawGpuShaderPass:
+                if (const auto* payload = static_cast<const DrawGpuPassPayload*>(cmd.payload)) {
+                    keel::discard(target.DrawGpuShaderPass(payload->desc, payload->punchHole));
+                }
+                break;
+        }
+    }
+}
+
 } // namespace
 
 void SwCanvas::Impl::FlushDeferred(SwCanvas& owner) {
@@ -108,6 +446,19 @@ void SwCanvas::Impl::FlushDeferred(SwCanvas& owner) {
         owner.Submit(deferredList);
     } else {
         const keel::u32 tileCount = (height + kTileHeightPx - 1u) / kTileHeightPx;
+        ComputeDeferredYIntervals(deferredList, width, height, frameStartScale, deferredIntervals);
+
+        tileHasWorkScratch.assign(tileCount, 0u);
+        for (keel::usize i = 0u; i < deferredIntervals.size(); ++i) {
+            const DeferredCmdInterval& iv = deferredIntervals[i];
+            if (iv.isStateCmd || iv.y0 >= iv.y1) continue;
+            const keel::u32 t0 = keel::as<keel::u32>(keel::max(0, iv.y0)) / kTileHeightPx;
+            const keel::u32 t1 = keel::min(tileCount - 1u, keel::as<keel::u32>(keel::max(0, iv.y1 - 1)) / kTileHeightPx);
+            for (keel::u32 t = t0; t <= t1; ++t) {
+                tileHasWorkScratch[t] = 1u;
+            }
+        }
+
         while (tileWorkers.size() < parallelWorkers) {
             tileWorkers.push_back(keel::make_unique<SwCanvas>(false));
         }
@@ -118,11 +469,14 @@ void SwCanvas::Impl::FlushDeferred(SwCanvas& owner) {
 
         struct TileDispatchCtx {
             Impl* owner{nullptr};
+            const DeferredCmdInterval* intervals{nullptr};
+            const keel::u8* tileHasWork{nullptr};
             keel::Atomic<bool> anyGpuPass{false};
         };
 
         auto tileBody = [](keel::u32 tileIdx, void* bodyCtx) {
             auto* ctx = static_cast<TileDispatchCtx*>(bodyCtx);
+            if (!ctx->tileHasWork[tileIdx]) return;
             Impl* o = ctx->owner;
             const keel::i32 y0 = keel::as<keel::i32>(tileIdx * kTileHeightPx);
             const keel::i32 y1 = keel::min(keel::as<keel::i32>(o->height), y0 + keel::as<keel::i32>(kTileHeightPx));
@@ -159,7 +513,7 @@ void SwCanvas::Impl::FlushDeferred(SwCanvas& owner) {
             wi->transformStack.clear();
             wi->ResetRootClip();
 
-            worker->Submit(o->deferredList);
+            ReplayTileCommands(*worker, o->deferredList, ctx->intervals, y0, y1, wi->replayScratchPath);
 
             if (wi->hasActiveGpuPasses) {
                 ctx->anyGpuPass.store(true, keel::MemoryOrder::Relaxed);
@@ -176,6 +530,8 @@ void SwCanvas::Impl::FlushDeferred(SwCanvas& owner) {
 
         TileDispatchCtx dispatchCtx{};
         dispatchCtx.owner = this;
+        dispatchCtx.intervals = deferredIntervals.data();
+        dispatchCtx.tileHasWork = tileHasWorkScratch.data();
 #if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
         detail::WarmupSimdDispatchHwy();
 #endif
@@ -562,12 +918,33 @@ bool SwCanvas::IsCachedLayerValid(
 ) const noexcept {
     if (!m_impl || logicalSize.x <= 0.0f || logicalSize.y <= 0.0f || scale <= 0.0f) return false;
     const Impl* cache = m_impl->CacheOwner();
+    OptionalLock lock(m_impl->replayingTile ? &cache->cacheMutex : nullptr);
     const keel::u32 wPx = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.x * scale)));
     const keel::u32 hPx = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.y * scale)));
     for (keel::usize i = 0u; i < cache->layerCache.size(); ++i) {
         const auto& e = cache->layerCache[i];
         if (e.layerKey == layerKey && e.stateHash == stateHash &&
             e.widthPx == wPx && e.heightPx == hPx && keel::abs(e.scale - scale) < 0.001f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SwCanvas::IsCachedLayerValidScaled(
+    keel::u64 layerKey,
+    keel::u64 stateHash,
+    keel::u32* outBakedPxW,
+    keel::u32* outBakedPxH
+) const noexcept {
+    if (!m_impl) return false;
+    const Impl* cache = m_impl->CacheOwner();
+    OptionalLock lock(m_impl->replayingTile ? &cache->cacheMutex : nullptr);
+    for (keel::usize i = 0u; i < cache->layerCache.size(); ++i) {
+        const auto& e = cache->layerCache[i];
+        if (e.layerKey == layerKey && e.stateHash == stateHash && !e.pixels.empty()) {
+            if (outBakedPxW) *outBakedPxW = e.widthPx;
+            if (outBakedPxH) *outBakedPxH = e.heightPx;
             return true;
         }
     }
@@ -604,7 +981,67 @@ bool SwCanvas::DrawCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Rect des
             );
             m_impl->BlitPremulImage(
                 e.pixels.data(), e.widthPx, e.heightPx, e.widthPx,
-                snappedPx, 0.0f, false, Color(255, 255, 255, 255), 255u, true
+                snappedPx, 0.0f, false, Color(255, 255, 255, 255), 255u, true, e.allOpaque
+            );
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SwCanvas::DrawCachedLayerScaled(
+    keel::u64 layerKey,
+    keel::u64 stateHash,
+    Rect destRect,
+    keel::f32 maxScaleRatio
+) {
+    if (!m_impl || !m_impl->HasTarget() || destRect.w <= 0.0f || destRect.h <= 0.0f || maxScaleRatio < 1.0f) {
+        return false;
+    }
+    if (m_impl->recording) {
+        keel::u32 bw = 0u;
+        keel::u32 bh = 0u;
+        if (!IsCachedLayerValidScaled(layerKey, stateHash, &bw, &bh) || bw == 0u || bh == 0u) {
+            return false;
+        }
+        const Rect rawPx = m_impl->ToPxRect(destRect);
+        const keel::f32 rx = rawPx.w / keel::as<keel::f32>(bw);
+        const keel::f32 ry = rawPx.h / keel::as<keel::f32>(bh);
+        const keel::f32 invMax = 1.0f / maxScaleRatio;
+        if (rx < invMax || rx > maxScaleRatio || ry < invMax || ry > maxScaleRatio) {
+            return false;
+        }
+        m_impl->deferredList.PushCachedLayer(layerKey, stateHash, destRect, maxScaleRatio);
+        return true;
+    }
+    Impl* cache = m_impl->CacheOwner();
+    OptionalLock lock(m_impl->replayingTile ? &cache->cacheMutex : nullptr);
+    const Rect rawPx = m_impl->ToPxRect(destRect);
+    const keel::f32 invMax = 1.0f / maxScaleRatio;
+    for (keel::usize i = 0u; i < cache->layerCache.size(); ++i) {
+        auto& e = cache->layerCache[i];
+        if (e.layerKey == layerKey && e.stateHash == stateHash && !e.pixels.empty() && e.widthPx > 0u && e.heightPx > 0u) {
+            const keel::f32 rx = rawPx.w / keel::as<keel::f32>(e.widthPx);
+            const keel::f32 ry = rawPx.h / keel::as<keel::f32>(e.heightPx);
+            if (rx < invMax || rx > maxScaleRatio || ry < invMax || ry > maxScaleRatio) {
+                return false;
+            }
+            if (!m_impl->replayingTile) {
+                e.lastUsedFrame = cache->frameCounter;
+            }
+            const bool exactSize = (keel::abs(rawPx.w - keel::as<keel::f32>(e.widthPx)) < 0.05f &&
+                                    keel::abs(rawPx.h - keel::as<keel::f32>(e.heightPx)) < 0.05f);
+            const Rect blitRect = exactSize
+                ? Rect(
+                    keel::as<keel::f32>(keel::round_i32(rawPx.x)),
+                    keel::as<keel::f32>(keel::round_i32(rawPx.y)),
+                    keel::as<keel::f32>(e.widthPx),
+                    keel::as<keel::f32>(e.heightPx)
+                )
+                : rawPx;
+            m_impl->BlitPremulImage(
+                e.pixels.data(), e.widthPx, e.heightPx, e.widthPx,
+                blitRect, 0.0f, false, Color(255, 255, 255, 255), 255u, true, e.allOpaque
             );
             return true;
         }
@@ -628,12 +1065,15 @@ bool SwCanvas::BakeCachedLayer(
     InvalidateCachedLayer(layerKey);
     while (m_impl->layerCache.size() >= Impl::kMaxCachedLayers ||
            (m_impl->layerCacheBytes + bytes > Impl::kMaxCachedLayerBytes && !m_impl->layerCache.empty())) {
-        keel::usize oldestIdx = 0u;
-        for (keel::usize i = 1u; i < m_impl->layerCache.size(); ++i) {
-            if (m_impl->layerCache[i].lastUsedFrame < m_impl->layerCache[oldestIdx].lastUsedFrame) {
+        keel::usize oldestIdx = keel::kInvalidIndex;
+        for (keel::usize i = 0u; i < m_impl->layerCache.size(); ++i) {
+            if (m_impl->layerCache[i].lastUsedFrame == m_impl->frameCounter) continue;
+            if (oldestIdx == keel::kInvalidIndex ||
+                m_impl->layerCache[i].lastUsedFrame < m_impl->layerCache[oldestIdx].lastUsedFrame) {
                 oldestIdx = i;
             }
         }
+        if (oldestIdx == keel::kInvalidIndex) break;
         const keel::usize dropBytes = m_impl->layerCache[oldestIdx].pixels.size() * sizeof(keel::u32);
         m_impl->layerCacheBytes = (m_impl->layerCacheBytes >= dropBytes) ? (m_impl->layerCacheBytes - dropBytes) : 0u;
         m_impl->layerCache.erase(oldestIdx);
@@ -680,6 +1120,15 @@ bool SwCanvas::BakeCachedLayer(
     m_impl->useTileBand = savedUseTileBand;
     m_impl->transformStack = keel::move(savedTransforms);
     m_impl->clipStack = keel::move(savedClips);
+
+    bool opaque = true;
+    for (keel::usize i = 0u; i < entry.pixels.size(); ++i) {
+        if ((entry.pixels[i] & 0xFF000000u) != 0xFF000000u) {
+            opaque = false;
+            break;
+        }
+    }
+    entry.allOpaque = opaque;
 
     m_impl->layerCacheBytes += bytes;
     m_impl->layerCache.push_back(keel::move(entry));
@@ -939,6 +1388,23 @@ void SwCanvas::DrawTextStyled(
     const Rect clipPx = clip.scissor.ToRect();
     if (clipPx.w <= 0.0f || clipPx.h <= 0.0f) return;
 
+    if (keel::abs(angleDeg) < 0.05f) {
+        bool multiline = false;
+        for (keel::usize i = 0u; i < text.size(); ++i) {
+            if (text[i] == '\n') {
+                multiline = true;
+                break;
+            }
+        }
+        if (!multiline) {
+            if (pxPos.y - scaledSize * 0.5f - 4.0f >= clipPx.Bottom() ||
+                pxPos.y + scaledSize * 2.2f + 4.0f <= clipPx.y ||
+                pxPos.x - 4.0f >= clipPx.Right()) {
+                return;
+            }
+        }
+    }
+
     if (keel::abs(angleDeg) < 0.05f && !clip.HasRoundedClip()) {
         OptionalLock lock(m_impl->replayingTile ? &cache->cacheMutex : nullptr);
         if (!cache->textEngine.IsAvailable()) return;
@@ -1052,6 +1518,11 @@ void SwCanvas::DrawTextBoxStyled(
     const auto& clip = m_impl->ActiveClipRef();
     const Rect clipPx = clip.scissor.ToRect();
     if (clipPx.w <= 0.0f || clipPx.h <= 0.0f) return;
+    const keel::f32 padY = keel::max(6.0f, fontSize * eff * 0.75f);
+    if (bPx.Bottom() + padY <= clipPx.y || bPx.y - padY >= clipPx.Bottom() ||
+        bPx.Right() + 4.0f <= clipPx.x || bPx.x - 4.0f >= clipPx.Right()) {
+        return;
+    }
 
     if (!clip.HasRoundedClip()) {
         OptionalLock lock(m_impl->replayingTile ? &cache->cacheMutex : nullptr);
@@ -1352,6 +1823,9 @@ void SwCanvas::TrimCaches() noexcept {
     m_impl->pixelCache.clear();
     m_impl->pixelCacheBytes = 0u;
     m_impl->depthBuffer.clear();
+    m_impl->deferredIntervals.clear();
+    m_impl->tileHasWorkScratch.clear();
+    m_impl->replayScratchPath.Clear();
     m_impl->tileWorkers.clear();
     m_impl->idleWorkers.clear();
 }

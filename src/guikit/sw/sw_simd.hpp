@@ -79,6 +79,47 @@ void BlitDataFieldRowHwy(
     keel::u32 bgPremul
 ) noexcept;
 
+void ShadeLinearGradientCoreRowHwy(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::i32 lutPos,
+    keel::i32 lutStep,
+    keel::i32 maxLutFixed,
+    const keel::u32* fillLut,
+    bool allOpaque
+) noexcept;
+
+void ShadeRadialGradientCoreRowHwy(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::f32 startNx,
+    keel::f32 invRx,
+    keel::f32 nySq,
+    keel::f32 lutScaleF,
+    keel::i32 maxLutIdx,
+    const keel::u32* fillLut,
+    bool allOpaque
+) noexcept;
+
+void RasterizeTriangle2DRowHwy(
+    keel::u32* row,
+    keel::i32 x0,
+    keel::i32 x1,
+    keel::f32 py,
+    keel::f32 p0x, keel::f32 p0y,
+    keel::f32 p1x, keel::f32 p1y,
+    keel::f32 p2x, keel::f32 p2y,
+    keel::f32 invArea,
+    keel::f32 invE0, keel::f32 invE1, keel::f32 invE2,
+    bool solidColor,
+    keel::u32 solidPremul,
+    keel::f32 c0r, keel::f32 c0g, keel::f32 c0b, keel::f32 c0a,
+    keel::f32 c1r, keel::f32 c1g, keel::f32 c1b, keel::f32 c1a,
+    keel::f32 c2r, keel::f32 c2g, keel::f32 c2b, keel::f32 c2a
+) noexcept;
+
 #endif // GUIKIT_SW_WITH_HIGHWAY
 
 } // namespace guikit::sw::detail

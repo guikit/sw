@@ -564,6 +564,12 @@ void SwCanvas::DrawGradientRoundRect(
                                 clip.BlendPixel(row + x, x, y, fillLut[keel::as<keel::usize>(idx)], 255u);
                                 lutPos += lutStep;
                             }
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+                            detail::ShadeLinearGradientCoreRowHwy(
+                                row, fx0, fx1, lutPos, lutStep, kMaxLutFixed, fillLut.data(), fillAllOpaque
+                            );
+                            lutPos += lutStep * (fx1 - fx0);
+#else
                             if (fillAllOpaque) {
                                 for (keel::i32 x = fx0; x < fx1; ++x) {
                                     const keel::i32 idx = keel::clamp(lutPos, 0, kMaxLutFixed) >> 16;
@@ -577,6 +583,7 @@ void SwCanvas::DrawGradientRoundRect(
                                     lutPos += lutStep;
                                 }
                             }
+#endif
                             for (keel::i32 x = fx1; x < coreX1; ++x) {
                                 const keel::i32 idx = keel::clamp(lutPos, 0, kMaxLutFixed) >> 16;
                                 clip.BlendPixel(row + x, x, y, fillLut[keel::as<keel::usize>(idx)], 255u);
@@ -599,6 +606,12 @@ void SwCanvas::DrawGradientRoundRect(
                                 clip.BlendPixel(row + x, x, y, sampleFillLut(t), 255u);
                                 nx += invRx;
                             }
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+                            detail::ShadeRadialGradientCoreRowHwy(
+                                row, fx0, fx1, nx, invRx, nySq, kLutScaleF, kMaxLutIdx, fillLut.data(), fillAllOpaque
+                            );
+                            nx += invRx * keel::as<keel::f32>(fx1 - fx0);
+#else
                             if (fillAllOpaque) {
                                 for (keel::i32 x = fx0; x < fx1; ++x) {
                                     const keel::f32 t = keel::sqrt(nx * nx + nySq);
@@ -612,6 +625,7 @@ void SwCanvas::DrawGradientRoundRect(
                                     nx += invRx;
                                 }
                             }
+#endif
                             for (keel::i32 x = fx1; x < coreX1; ++x) {
                                 const keel::f32 t = keel::sqrt(nx * nx + nySq);
                                 clip.BlendPixel(row + x, x, y, sampleFillLut(t), 255u);
