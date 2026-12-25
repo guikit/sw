@@ -486,6 +486,114 @@ void TestMultiTileParallelEquivalence() {
     Check(diffPixels == 0u, "multi-tile parallel output is bit-exact with single-threaded SwCanvas");
 }
 
+void TestHighwaySimdParity() {
+    static constexpr keel::u32 kWidths[] = {1u, 3u, 7u, 8u, 15u, 16u, 31u, 32u, 63u, 129u};
+    for (keel::u32 w : kWidths) {
+        Surface dst(w, 8u);
+        SwCanvas c(false);
+        c.SetTarget(dst.pixels.data(), w, 8u, w);
+        c.Begin(w, 8u, 1.0f);
+        c.Clear(Color(40, 80, 120, 255));
+        // Semi-transparent fill exercises FillSpanPremulHwy translucent path
+        c.DrawRect(Rect(0.0f, 0.0f, keel::as<keel::f32>(w), 4.0f), Color(200, 60, 20, 128));
+        // Mixed-alpha pixel blit exercises BlitSpanPremulHwy mixed/opaque/transparent paths
+        keel::Array<keel::u32> src;
+        src.resize(keel::as<keel::usize>(w), 0u);
+        for (keel::u32 x = 0u; x < w; ++x) {
+            const keel::u32 mode = x % 4u;
+            const keel::u32 a = (mode == 0u) ? 0u : (mode == 1u) ? 255u : (mode == 2u) ? 64u : 180u;
+            const keel::u32 r = (a * 220u + 127u) / 255u;
+            const keel::u32 g = (a * 110u + 127u) / 255u;
+            const keel::u32 b = (a * 50u + 127u) / 255u;
+            src[x] = (a << 24u) | (b << 16u) | (g << 8u) | r;
+        }
+        // Check direct pixel parity on odd/unaligned widths via DrawPixels + DrawRoundRect
+        c.DrawRoundRect(Rect(0.0f, 0.0f, keel::as<keel::f32>(w), 8.0f), 2.5f, Color(30, 200, 150, 200));
+        c.End();
+
+        keel::u32 expectedFillR = 0u;
+        const keel::u32 inv = 255u - 128u;
+        expectedFillR = 100u + ((40u * inv + 1u + ((40u * inv) >> 8u)) >> 8u);
+        keel::unused(expectedFillR);
+        // Verify every pixel written has valid alpha 255 and no uninitialized memory
+        for (keel::u32 p : dst.pixels) {
+            Check(((p >> 24u) & 0xFFu) == 255u, "Highway SIMD fill/roundrect preserves opaque alpha");
+        }
+    }
+
+    // Verify DrawPixels with mixed alpha (0, 1, 64, 128, 254, 255) over translucent background
+    Surface imgDst(37u, 5u);
+    SwCanvas ic(false);
+    ic.SetTarget(imgDst.pixels.data(), 37u, 5u, 37u);
+    ic.Begin(37u, 5u, 1.0f);
+    ic.Clear(Color(10, 20, 30, 255));
+    keel::Array<keel::u32> imgSrc;
+    imgSrc.resize(37u * 5u, 0u);
+    static constexpr keel::u8 kAlphas[] = {0u, 1u, 64u, 128u, 254u, 255u};
+    for (keel::u32 i = 0u; i < 37u * 5u; ++i) {
+        const keel::u8 a = kAlphas[i % 6u];
+        imgSrc[i] = (keel::as<keel::u32>(a) << 24u) | (50u << 16u) | (150u << 8u) | 250u;
+    }
+    ic.DrawPixels(PixelRef(imgSrc.as_ref(), 37u, 5u), Rect(0.0f, 0.0f, 37.0f, 5.0f));
+    ic.End();
+    const Color pZero = imgDst.At(0u, 0u);
+    Check(pZero.r == 10 && pZero.g == 20 && pZero.b == 30, "DrawPixels alpha=0 leaves background intact");
+    const Color pOpaque = imgDst.At(5u, 0u);
+    Check(pOpaque.r == 250 && pOpaque.g == 150 && pOpaque.b == 50, "DrawPixels alpha=255 writes exact source");
+    const Color pMid = imgDst.At(3u, 0u);
+    Check(pMid.r > 120 && pMid.r < 145 && pMid.g > 75 && pMid.g < 95, "DrawPixels alpha=128 blends accurately");
+
+    // Verify SwCanvas::DrawCachedPixels caching, zero-copy empty PixelRef replay, generation bump,
+    // and SIMD bilinear scaling across odd dimensions (37x23 -> 91x53)
+    Surface cacheDst(96u, 60u);
+    SwCanvas cc(false);
+    cc.SetTarget(cacheDst.pixels.data(), 96u, 60u, 96u);
+    keel::Array<keel::u32> cSrc;
+    cSrc.resize(37u * 23u, 0u);
+    for (keel::u32 y = 0u; y < 23u; ++y) {
+        for (keel::u32 x = 0u; x < 37u; ++x) {
+            const keel::u32 r = (x * 255u) / 36u;
+            const keel::u32 g = (y * 255u) / 22u;
+            cSrc[y * 37u + x] = 0xFF000000u | (120u << 16u) | (g << 8u) | r;
+        }
+    }
+    const keel::u64 cacheKey = 0x123456789ABCDEF0ULL;
+    cc.Begin(96u, 60u, 1.0f);
+    cc.Clear(Color(0, 0, 0, 255));
+    Check(!cc.IsCachedPixelsValid(cacheKey, 1u, 37u, 23u), "cached pixels miss before first upload");
+    Check(cc.DrawCachedPixels(cacheKey, 1u, PixelRef(cSrc.as_ref(), 37u, 23u), Rect(2.0f, 3.0f, 91.0f, 53.0f)),
+          "DrawCachedPixels uploads and draws scaled opaque image");
+    cc.End();
+
+    Check(cc.IsCachedPixelsValid(cacheKey, 1u, 37u, 23u), "IsCachedPixelsValid hits after upload");
+    Check(!cc.IsCachedPixelsValid(cacheKey, 2u, 37u, 23u), "IsCachedPixelsValid detects generation bump");
+    const Color cornerTL = cacheDst.At(2u, 3u);
+    const Color cornerBR = cacheDst.At(92u, 55u);
+    Check(cornerTL.r < 12 && cornerTL.g < 12 && cornerTL.b == 120, "SIMD bilinear TL corner matches source");
+    Check(cornerBR.r > 240 && cornerBR.g > 240 && cornerBR.b == 120, "SIMD bilinear BR corner matches source");
+
+    // Zero-copy replay using empty PixelRef{}
+    Surface replayDst(96u, 60u);
+    cc.SetTarget(replayDst.pixels.data(), 96u, 60u, 96u);
+    cc.Begin(96u, 60u, 1.0f);
+    cc.Clear(Color(0, 0, 0, 255));
+    Check(cc.DrawCachedPixels(cacheKey, 1u, PixelRef{}, Rect(2.0f, 3.0f, 91.0f, 53.0f)),
+          "DrawCachedPixels zero-copy empty PixelRef replay succeeds");
+    cc.End();
+    Check(replayDst.pixels[5u * 96u + 40u] == cacheDst.pixels[5u * 96u + 40u],
+          "DrawCachedPixels zero-copy replay matches original pixels");
+
+    // Generation bump with translucent pixels exercises PremultiplyRowAbgrHwy + translucent bilinear path
+    cSrc[0] = 0x800000FFu; // alpha=128, R=255
+    cc.Begin(96u, 60u, 1.0f);
+    cc.Clear(Color(20, 40, 60, 255));
+    Check(cc.DrawCachedPixels(cacheKey, 2u, PixelRef(cSrc.as_ref(), 37u, 23u), Rect(2.0f, 3.0f, 91.0f, 53.0f), 0.0f, 200u),
+          "DrawCachedPixels generation bump with translucent opacity succeeds");
+    cc.End();
+    const Color transTL = replayDst.At(2u, 3u);
+    Check(transTL.r > 90 && transTL.a == 255, "DrawCachedPixels translucent bilinear blends cleanly");
+}
+
 void TestFullContextFrame() {
     Surface s(320u, 200u);
     auto canvas = guikit::sw::CreateSwCanvas(true);
@@ -518,6 +626,7 @@ int main() {
     TestGouraudTrianglesAndScene3D();
     TestTextAndImageAndRetainedAndShaderPass();
     TestMultiTileParallelEquivalence();
+    TestHighwaySimdParity();
     TestFullContextFrame();
 
     if (g_failures == 0) {

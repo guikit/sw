@@ -1,4 +1,5 @@
 #include "guikit/sw/sw_internal.hpp"
+#include "guikit/sw/sw_simd.hpp"
 #include "keel/static_array.h"
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -12,6 +13,10 @@
 namespace guikit::sw::detail {
 
 void FillSpanPremul(keel::u32* dst, keel::u32 count, keel::u32 srcPremul) noexcept {
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+    FillSpanPremulHwy(dst, count, srcPremul);
+    return;
+#else
     if (!dst || count == 0u) return;
     const keel::u32 sa = (srcPremul >> 24u) & 0xFFu;
     if (sa == 0u) return;
@@ -78,9 +83,14 @@ void FillSpanPremul(keel::u32* dst, keel::u32 count, keel::u32 srcPremul) noexce
     for (; i < count; ++i) {
         dst[i] = BlendSrcOverPremul(dst[i], srcPremul);
     }
+#endif
 }
 
 void StoreSpanRaw(keel::u32* dst, keel::u32 count, keel::u32 rawPixel) noexcept {
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+    StoreSpanRawHwy(dst, count, rawPixel);
+    return;
+#else
     if (!dst || count == 0u) return;
     keel::u32 i = 0u;
 #if defined(GUIKIT_SW_SIMD_NEON)
@@ -97,9 +107,14 @@ void StoreSpanRaw(keel::u32* dst, keel::u32 count, keel::u32 rawPixel) noexcept 
     for (; i < count; ++i) {
         dst[i] = rawPixel;
     }
+#endif
 }
 
 void BlitSpanPremul(keel::u32* dst, const keel::u32* src, keel::u32 count) noexcept {
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+    BlitSpanPremulHwy(dst, src, count);
+    return;
+#else
     if (!dst || !src || count == 0u) return;
     keel::u32 i = 0u;
     for (; i + 4u <= count; i += 4u) {
@@ -142,6 +157,7 @@ void BlitSpanPremul(keel::u32* dst, const keel::u32* src, keel::u32 count) noexc
         if (sa == 255u) dst[i] = s;
         else dst[i] = BlendSrcOverPremul(dst[i], s);
     }
+#endif
 }
 
 } // namespace guikit::sw::detail
@@ -362,6 +378,12 @@ void SwCanvas::DrawRoundRect(
             }
             for (keel::i32 x = coreX1; x < x1; ++x) shadePixel(x);
         } else {
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+            if (!hasStroke && !clip.HasRoundedClip()) {
+                detail::ShadeRoundRectRowHwy(row, x0, x1, py, cx, hx, hy, r, fillPremul);
+                continue;
+            }
+#endif
             for (keel::i32 x = x0; x < x1; ++x) shadePixel(x);
         }
     }

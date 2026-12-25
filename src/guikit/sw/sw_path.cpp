@@ -1,4 +1,5 @@
 #include "guikit/sw/sw_internal.hpp"
+#include "guikit/sw/sw_simd.hpp"
 
 namespace guikit::sw {
 
@@ -163,8 +164,18 @@ void SwCanvas::Impl::FillSubpathsAA(
             }
         }
 
-        keel::f32 accum = 0.0f;
         keel::u32* row = target + keel::as<keel::usize>(y) * stride;
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+        if (!clip.HasRoundedClip()) {
+            if (rule == FillRule::EvenOdd) {
+                detail::CommitScanlineCoverageEvenOddHwy(row, bx0, scanCover.data(), scanArea.data(), spanW, srcPremul);
+            } else {
+                detail::CommitScanlineCoverageNonZeroHwy(row, bx0, scanCover.data(), scanArea.data(), spanW, srcPremul);
+            }
+            continue;
+        }
+#endif
+        keel::f32 accum = 0.0f;
         for (keel::usize i = 0u; i < spanW; ++i) {
             const keel::f32 c = scanCover[i];
             const keel::f32 a = scanArea[i];

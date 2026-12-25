@@ -8,6 +8,7 @@ endif()
 
 option(GUIKIT_SW_BUILD_TESTS "Build GuiKit Software Canvas unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(GUIKIT_SW_INSTALL "Enable CMake install targets for guikit_sw" ${PROJECT_IS_TOP_LEVEL})
+option(GUIKIT_SW_WITH_HIGHWAY "Enable Google Highway multi-target SIMD in guikit_sw" ON)
 
 if (GUIKIT_SW_BUILD_TESTS)
     enable_testing()
@@ -33,11 +34,35 @@ elseif (NOT KEEL_FREESTANDING AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
     endif()
 endif()
 
-add_library(guikit_sw STATIC
+set(GUIKIT_SW_SOURCES
     src/guikit/sw/sw_canvas.cpp
     src/guikit/sw/sw_path.cpp
     src/guikit/sw/sw_sdf.cpp
 )
+set(_SW_USE_HWY OFF)
+if (GUIKIT_SW_WITH_HIGHWAY AND TARGET hwy)
+    set(_SW_USE_HWY ON)
+elseif (GUIKIT_SW_WITH_HIGHWAY AND NOT KEEL_FREESTANDING AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    find_package(hwy QUIET CONFIG)
+    set(_hwy_imported_usable ON)
+    if (MSVC AND TARGET hwy::hwy)
+        get_target_property(_hwy_cfgs hwy::hwy IMPORTED_CONFIGURATIONS)
+        if ((CMAKE_CONFIGURATION_TYPES OR CMAKE_BUILD_TYPE STREQUAL "Debug") AND NOT "DEBUG" IN_LIST _hwy_cfgs)
+            set(_hwy_imported_usable OFF)
+        endif()
+    endif()
+    if (TARGET hwy::hwy AND _hwy_imported_usable AND NOT TARGET hwy)
+        add_library(hwy ALIAS hwy::hwy)
+    endif()
+    if (TARGET hwy)
+        set(_SW_USE_HWY ON)
+    endif()
+endif()
+if (_SW_USE_HWY)
+    list(APPEND GUIKIT_SW_SOURCES src/guikit/sw/sw_highway.cpp)
+endif()
+
+add_library(guikit_sw STATIC ${GUIKIT_SW_SOURCES})
 add_library(guikit::sw ALIAS guikit_sw)
 set_target_properties(guikit_sw PROPERTIES EXPORT_NAME sw)
 
@@ -50,6 +75,13 @@ target_include_directories(guikit_sw
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(guikit_sw PUBLIC guikit::core)
+if (_SW_USE_HWY)
+    target_link_libraries(guikit_sw PRIVATE hwy)
+    target_compile_definitions(guikit_sw PRIVATE GUIKIT_SW_WITH_HIGHWAY=1)
+    if (MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(src/guikit/sw/sw_highway.cpp PROPERTIES COMPILE_OPTIONS "/wd4127;/bigobj")
+    endif()
+endif()
 if (GUIKIT_SW_HAS_TEXT AND TARGET guikit::text)
     target_link_libraries(guikit_sw PUBLIC guikit::text)
     target_compile_definitions(guikit_sw PRIVATE GUIKIT_SW_HAS_TEXT_ENGINE=1)
@@ -63,6 +95,7 @@ endif()
 if (COMMAND keel_enforce_guidelines)
     keel_enforce_guidelines(guikit_sw
         HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        ALLOWED_ANGLE_PREFIXES "hwy/"
         STANDALONE_HEADERS ${_SW_STANDALONE_HEADERS}
         TEST_NAME guikit_sw_header_purity_scan
     )

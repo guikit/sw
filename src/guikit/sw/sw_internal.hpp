@@ -27,6 +27,16 @@ struct CachedLayerEntry {
     keel::Array<keel::u32> pixels;
 };
 
+struct CachedPixelsEntry {
+    keel::u64 cacheKey{0u};
+    keel::u64 generation{0u};
+    keel::u32 widthPx{0u};
+    keel::u32 heightPx{0u};
+    bool allOpaque{false};
+    keel::u64 lastUsedFrame{0u};
+    keel::Array<keel::u32> premulPixels;
+};
+
 struct PathPoint {
     keel::f32 x{0.0f};
     keel::f32 y{0.0f};
@@ -49,6 +59,8 @@ struct PathEdge {
 struct SwCanvas::Impl {
     static constexpr keel::usize kMaxCachedLayers = 24u;
     static constexpr keel::usize kMaxCachedLayerBytes = 24u * 1024u * 1024u;
+    static constexpr keel::usize kMaxCachedPixels = 32u;
+    static constexpr keel::usize kMaxCachedPixelBytes = 64u * 1024u * 1024u;
 
     keel::u32* target{nullptr};
     keel::u32 width{0u};
@@ -83,6 +95,9 @@ struct SwCanvas::Impl {
     keel::Array<CachedLayerEntry> layerCache;
     keel::usize layerCacheBytes{0u};
 
+    keel::Array<CachedPixelsEntry> pixelCache;
+    keel::usize pixelCacheBytes{0u};
+
     // Deferred DrawList & SMP tile-band state
     DrawList deferredList{};
     keel::Arena deferredGpuArena{4096};
@@ -94,7 +109,7 @@ struct SwCanvas::Impl {
     void* parallelUserCtx{nullptr};
     keel::u32 parallelWorkers{1u};
 
-    keel::Mutex cacheMutex{};
+    mutable keel::Mutex cacheMutex{};
     Impl* sharedCaches{nullptr};
 
     bool useTileBand{false};
@@ -188,7 +203,8 @@ struct SwCanvas::Impl {
         bool isMask,
         Color tint,
         keel::u8 opacity,
-        bool srcAlreadyPremul
+        bool srcAlreadyPremul,
+        bool srcAllOpaque = false
     );
 };
 

@@ -193,6 +193,20 @@ public:
         keel::f32 cornerRadius = 0.0f,
         keel::u8 opacity = 255
     ) override;
+    [[nodiscard]] bool IsCachedPixelsValid(
+        keel::u64 cacheKey,
+        keel::u64 generation,
+        keel::u32 width = 0u,
+        keel::u32 height = 0u
+    ) const noexcept override;
+    bool DrawCachedPixels(
+        keel::u64 cacheKey,
+        keel::u64 generation,
+        PixelRef pixels,
+        Rect destRect,
+        keel::f32 cornerRadius = 0.0f,
+        keel::u8 opacity = 255u
+    ) override;
 
     void TrimCaches() noexcept override;
 

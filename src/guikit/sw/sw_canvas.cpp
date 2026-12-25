@@ -1,5 +1,6 @@
 #include "guikit/sw.hpp"
 #include "guikit/sw/sw_internal.hpp"
+#include "guikit/sw/sw_simd.hpp"
 
 #include "guikit/backend/text_compositor.hpp"
 #include "guikit/backend/vector_backend.hpp"
@@ -175,6 +176,9 @@ void SwCanvas::Impl::FlushDeferred(SwCanvas& owner) {
 
         TileDispatchCtx dispatchCtx{};
         dispatchCtx.owner = this;
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+        detail::WarmupSimdDispatchHwy();
+#endif
         parallelFn(tileCount, parallelUserCtx, tileBody, &dispatchCtx);
         if (dispatchCtx.anyGpuPass.load(keel::MemoryOrder::Relaxed)) {
             hasActiveGpuPasses = true;
@@ -198,9 +202,10 @@ void SwCanvas::Impl::BlitPremulImage(
     bool isMask,
     Color tint,
     keel::u8 opacity,
-    bool srcAlreadyPremul
+    bool srcAlreadyPremul,
+    bool srcAllOpaque
 ) {
-    if (!HasTarget() || !srcPixels || srcW == 0u || srcH == 0u || destPx.w <= 0.0f || destPx.h <= 0.0f) {
+    if (!HasTarget() || !srcPixels || srcW == 0u || srcH == 0u || destPx.w <= 0.0f || destPx.h <= 0.0f || opacity == 0u) {
         return;
     }
     const auto& clip = ActiveClipRef();
@@ -226,8 +231,8 @@ void SwCanvas::Impl::BlitPremulImage(
     const keel::i32 baseDstY = keel::round_i32(destPx.y);
     const keel::u32 tintPremul = detail::PremultiplyColor(tint);
 
-    // Fast path for opaque 1:1 unrounded premultiplied blits (e.g. cached retained layers)
-    if (exact1to1 && srcAlreadyPremul && !isMask && !hasCorner && opacity == 255u) {
+    // Fast path for 1:1 unrounded premultiplied blits (cached retained layers & cached pixel buffers)
+    if (exact1to1 && (srcAlreadyPremul || srcAllOpaque) && !isMask && !hasCorner) {
         const keel::i32 bx0 = keel::max(x0, baseDstX);
         const keel::i32 bx1 = keel::min(x1, baseDstX + keel::as<keel::i32>(srcW));
         if (bx0 < bx1) {
@@ -236,11 +241,83 @@ void SwCanvas::Impl::BlitPremulImage(
                 if (sy < 0 || sy >= keel::as<keel::i32>(srcH)) continue;
                 keel::u32* dstRow = target + keel::as<keel::usize>(y) * stride;
                 const keel::u32* srcRow = srcPixels + keel::as<keel::usize>(sy) * srcStride;
-                clip.BlitSpan(dstRow, srcRow + (bx0 - baseDstX), bx0, bx1, y);
+                if (opacity == 255u && !srcAllOpaque) {
+                    clip.BlitSpan(dstRow, srcRow + (bx0 - baseDstX), bx0, bx1, y);
+                } else {
+                    keel::i32 fx0 = bx0;
+                    keel::i32 fx1 = bx1;
+                    if (clip.HasRoundedClip()) {
+                        clip.ComputeFullCoverageSpan(y, bx0, bx1, fx0, fx1);
+                    }
+                    for (keel::i32 x = bx0; x < fx0; ++x) {
+                        const keel::u32 s = srcRow[x - baseDstX];
+                        if ((s >> 24u) > 0u) clip.BlendPixel(dstRow + x, x, y, s, opacity);
+                    }
+                    if (fx0 < fx1) {
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+                        detail::ScaleAndBlitSpanPremulHwy(
+                            dstRow + fx0, srcRow + (fx0 - baseDstX), keel::as<keel::u32>(fx1 - fx0), opacity, srcAllOpaque
+                        );
+#else
+                        if (opacity == 255u && srcAllOpaque) {
+                            keel::mem_copy(dstRow + fx0, srcRow + (fx0 - baseDstX), keel::as<keel::usize>(fx1 - fx0) * sizeof(keel::u32));
+                        } else {
+                            for (keel::i32 x = fx0; x < fx1; ++x) {
+                                const keel::u32 s = srcRow[x - baseDstX];
+                                if ((s >> 24u) > 0u) dstRow[x] = detail::BlendSrcOverPremulCov(dstRow[x], s, opacity);
+                            }
+                        }
+#endif
+                    }
+                    for (keel::i32 x = fx1; x < bx1; ++x) {
+                        const keel::u32 s = srcRow[x - baseDstX];
+                        if ((s >> 24u) > 0u) clip.BlendPixel(dstRow + x, x, y, s, opacity);
+                    }
+                }
             }
         }
         return;
     }
+
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+    // Fast SIMD bilinear path for scaled unrounded premultiplied or opaque blits
+    if (!exact1to1 && (srcAlreadyPremul || srcAllOpaque) && !isMask && !hasCorner) {
+        const keel::f32 maxSrcYF = keel::as<keel::f32>(srcH - 1u);
+        for (keel::i32 y = y0; y < y1; ++y) {
+            const keel::f32 py = keel::as<keel::f32>(y) + 0.5f;
+            const keel::f32 v = (py - destPx.y) * invH;
+            const keel::f32 fy = keel::clamp(v * keel::as<keel::f32>(srcH) - 0.5f, 0.0f, maxSrcYF);
+            const keel::u32 iy0 = keel::as<keel::u32>(keel::floor_i32(fy));
+            const keel::u32 iy1 = keel::min(iy0 + 1u, srcH - 1u);
+            const keel::u32 wy1_256 = keel::as<keel::u32>(keel::clamp(keel::round_i32((fy - keel::as<keel::f32>(iy0)) * 256.0f), 0, 256));
+            keel::u32* dstRow = target + keel::as<keel::usize>(y) * stride;
+            const keel::u32* row0 = srcPixels + keel::as<keel::usize>(iy0) * srcStride;
+            const keel::u32* row1 = srcPixels + keel::as<keel::usize>(iy1) * srcStride;
+
+            keel::i32 fx0 = x0;
+            keel::i32 fx1 = x1;
+            if (clip.HasRoundedClip()) {
+                clip.ComputeFullCoverageSpan(y, x0, x1, fx0, fx1);
+            }
+            for (keel::i32 x = x0; x < fx0; ++x) {
+                const keel::f32 u = (keel::as<keel::f32>(x) + 0.5f - destPx.x) * invW;
+                const keel::u32 s = BilinearSample(srcPixels, srcW, srcH, srcStride, u, v);
+                if ((s >> 24u) > 0u) clip.BlendPixel(dstRow + x, x, y, s, opacity);
+            }
+            if (fx0 < fx1) {
+                detail::BlitBilinearPremulRowHwy(
+                    dstRow, fx0, fx1, row0, row1, srcW, destPx.x, invW, wy1_256, opacity, srcAllOpaque
+                );
+            }
+            for (keel::i32 x = fx1; x < x1; ++x) {
+                const keel::f32 u = (keel::as<keel::f32>(x) + 0.5f - destPx.x) * invW;
+                const keel::u32 s = BilinearSample(srcPixels, srcW, srcH, srcStride, u, v);
+                if ((s >> 24u) > 0u) clip.BlendPixel(dstRow + x, x, y, s, opacity);
+            }
+        }
+        return;
+    }
+#endif
 
     for (keel::i32 y = y0; y < y1; ++y) {
         const keel::f32 py = keel::as<keel::f32>(y) + 0.5f;
@@ -295,6 +372,9 @@ void SwCanvas::Impl::BlitPremulImage(
 
 SwCanvas::SwCanvas(bool loadDefaultFonts)
     : m_impl(keel::make_unique<Impl>()) {
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+    detail::WarmupSimdDispatchHwy();
+#endif
 #if defined(GUIKIT_SW_HAS_TEXT_ENGINE) && GUIKIT_SW_HAS_TEXT_ENGINE
     if (loadDefaultFonts && m_impl->textEngine.IsAvailable()) {
         keel::discard(m_impl->textEngine.LoadDefaultEmbeddedFonts());
@@ -445,6 +525,16 @@ bool SwCanvas::DrawGpuShaderPass(const GpuShaderPassDesc& pass, bool punchHole) 
 
         const keel::f32* srcRow = field + keel::as<keel::usize>(rowIdx) * texW;
         keel::u32* dstRow = m_impl->target + keel::as<keel::usize>(y) * m_impl->stride;
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+        if (!clip.HasRoundedClip()) {
+            detail::BlitDataFieldRowHwy(
+                dstRow, x0, x1, srcRow, texW,
+                plotPx.x, invPlotW, xMinNorm, xMaxNorm - xMinNorm,
+                valMin, invSpan, lut, bgPremul
+            );
+            continue;
+        }
+#endif
         for (keel::i32 x = x0; x < x1; ++x) {
             const keel::f32 uRaw = keel::clamp(((keel::as<keel::f32>(x) + 0.5f) - plotPx.x) * invPlotW, 0.0f, 1.0f);
             const keel::f32 u = xMinNorm + uRaw * (xMaxNorm - xMinNorm);
@@ -1079,6 +1169,165 @@ bool SwCanvas::DrawPixels(PixelRef pixels, Rect destRect, keel::f32 cornerRadius
     return true;
 }
 
+bool SwCanvas::IsCachedPixelsValid(
+    keel::u64 cacheKey,
+    keel::u64 generation,
+    keel::u32 width,
+    keel::u32 height
+) const noexcept {
+    if (!m_impl || cacheKey == 0u) return false;
+    const Impl* cache = m_impl->CacheOwner();
+    OptionalLock lock(m_impl->replayingTile ? &cache->cacheMutex : nullptr);
+    for (keel::usize i = 0u; i < cache->pixelCache.size(); ++i) {
+        const CachedPixelsEntry& e = cache->pixelCache[i];
+        if (e.cacheKey == cacheKey && e.generation == generation) {
+            if (width != 0u && e.widthPx != width) return false;
+            if (height != 0u && e.heightPx != height) return false;
+            return !e.premulPixels.empty();
+        }
+    }
+    return false;
+}
+
+bool SwCanvas::DrawCachedPixels(
+    keel::u64 cacheKey,
+    keel::u64 generation,
+    PixelRef pixels,
+    Rect destRect,
+    keel::f32 cornerRadius,
+    keel::u8 opacity
+) {
+    if (!m_impl || !m_impl->HasTarget() || opacity == 0u ||
+        destRect.w <= 0.0f || destRect.h <= 0.0f) {
+        return false;
+    }
+    if (cacheKey == 0u) {
+        return DrawPixels(pixels, destRect, cornerRadius, opacity);
+    }
+
+    Impl* cache = m_impl->CacheOwner();
+    const keel::u32* cachedData = nullptr;
+    keel::u32 cachedW = 0u;
+    keel::u32 cachedH = 0u;
+    bool cachedAllOpaque = false;
+
+    {
+        OptionalLock lock(m_impl->replayingTile ? &cache->cacheMutex : nullptr);
+        keel::usize matchIdx = keel::kInvalidIndex;
+        for (keel::usize i = 0u; i < cache->pixelCache.size(); ++i) {
+            if (cache->pixelCache[i].cacheKey == cacheKey) {
+                matchIdx = i;
+                break;
+            }
+        }
+
+        const bool wantHit = (matchIdx != keel::kInvalidIndex) &&
+                             (cache->pixelCache[matchIdx].generation == generation) &&
+                             (pixels.Empty() ||
+                              (cache->pixelCache[matchIdx].widthPx == pixels.Width() &&
+                               cache->pixelCache[matchIdx].heightPx == pixels.Height()));
+
+        if (wantHit) {
+            CachedPixelsEntry& e = cache->pixelCache[matchIdx];
+            e.lastUsedFrame = cache->frameCounter;
+            cachedData = e.premulPixels.data();
+            cachedW = e.widthPx;
+            cachedH = e.heightPx;
+            cachedAllOpaque = e.allOpaque;
+        } else {
+            if (pixels.Empty()) {
+                return false;
+            }
+            const keel::u32 w = pixels.Width();
+            const keel::u32 h = pixels.Height();
+            const auto countOpt = keel::checked_mul(keel::as<keel::usize>(w), keel::as<keel::usize>(h));
+            if (!countOpt || *countOpt == 0u) {
+                return false;
+            }
+            const keel::usize count = *countOpt;
+            const keel::usize newBytes = count * sizeof(keel::u32);
+
+            if (matchIdx == keel::kInvalidIndex) {
+                // Evict oldest unused LRU entry if over count/byte budget (never evict current-frame entries)
+                while (cache->pixelCache.size() >= Impl::kMaxCachedPixels ||
+                       (cache->pixelCacheBytes + newBytes > Impl::kMaxCachedPixelBytes && !cache->pixelCache.empty())) {
+                    keel::usize victim = keel::kInvalidIndex;
+                    for (keel::usize i = 0u; i < cache->pixelCache.size(); ++i) {
+                        if (cache->pixelCache[i].lastUsedFrame == cache->frameCounter) continue;
+                        if (victim == keel::kInvalidIndex ||
+                            cache->pixelCache[i].lastUsedFrame < cache->pixelCache[victim].lastUsedFrame) {
+                            victim = i;
+                        }
+                    }
+                    if (victim == keel::kInvalidIndex) break;
+                    cache->pixelCacheBytes -= cache->pixelCache[victim].premulPixels.size() * sizeof(keel::u32);
+                    cache->pixelCache.erase(victim);
+                }
+                cache->pixelCache.push_back(CachedPixelsEntry{});
+                matchIdx = cache->pixelCache.size() - 1u;
+            } else {
+                const keel::usize oldBytes = cache->pixelCache[matchIdx].premulPixels.size() * sizeof(keel::u32);
+                cache->pixelCacheBytes = (cache->pixelCacheBytes >= oldBytes) ? (cache->pixelCacheBytes - oldBytes) : 0u;
+            }
+
+            CachedPixelsEntry& e = cache->pixelCache[matchIdx];
+            e.cacheKey = cacheKey;
+            e.generation = generation;
+            e.widthPx = w;
+            e.heightPx = h;
+            e.lastUsedFrame = cache->frameCounter;
+            e.premulPixels.resize(count);
+            bool allOpaque = true;
+            for (keel::u32 row = 0u; row < h; ++row) {
+                const keel::u32* srcRow = pixels.Row(row).data();
+                keel::u32* dstRow = e.premulPixels.data() + keel::as<keel::usize>(row) * w;
+#if defined(GUIKIT_SW_WITH_HIGHWAY) && GUIKIT_SW_WITH_HIGHWAY
+                if (!detail::PremultiplyRowAbgrHwy(srcRow, dstRow, w)) {
+                    allOpaque = false;
+                }
+#else
+                for (keel::u32 x = 0u; x < w; ++x) {
+                    const keel::u32 s = srcRow[x];
+                    if ((s & 0xFF000000u) == 0xFF000000u) {
+                        dstRow[x] = s;
+                    } else {
+                        allOpaque = false;
+                        dstRow[x] = detail::PremultiplyColor(Color(
+                            keel::as<keel::u8>(s & 0xFFu),
+                            keel::as<keel::u8>((s >> 8u) & 0xFFu),
+                            keel::as<keel::u8>((s >> 16u) & 0xFFu),
+                            keel::as<keel::u8>((s >> 24u) & 0xFFu)
+                        ));
+                    }
+                }
+#endif
+            }
+            e.allOpaque = allOpaque;
+            cache->pixelCacheBytes += newBytes;
+            cachedData = e.premulPixels.data();
+            cachedW = e.widthPx;
+            cachedH = e.heightPx;
+            cachedAllOpaque = e.allOpaque;
+        }
+    }
+
+    if (m_impl->recording) {
+        // Zero-copy deferred replay: cached premultiplied pixels are already stored in `cache->pixelCache`
+        // and protected from eviction for the duration of `frameCounter`.
+        m_impl->deferredList.PushCachedPixels(cacheKey, generation, PixelRef{}, destRect, cornerRadius, opacity, false);
+        return true;
+    }
+
+    if (!cachedData || cachedW == 0u || cachedH == 0u) return false;
+    const keel::f32 eff = m_impl->EffScale();
+    m_impl->BlitPremulImage(
+        cachedData, cachedW, cachedH, cachedW,
+        m_impl->ToPxRect(destRect), cornerRadius * eff, false,
+        Color(255, 255, 255, 255), opacity, true, cachedAllOpaque
+    );
+    return true;
+}
+
 void SwCanvas::SetParallelExecutor(ParallelTileFn fn, void* userCtx, keel::u32 workerCount) noexcept {
     if (!m_impl) return;
     if (m_impl->recording) {
@@ -1100,6 +1349,8 @@ void SwCanvas::TrimCaches() noexcept {
     m_impl->imageCache.Clear();
     m_impl->layerCache.clear();
     m_impl->layerCacheBytes = 0u;
+    m_impl->pixelCache.clear();
+    m_impl->pixelCacheBytes = 0u;
     m_impl->depthBuffer.clear();
     m_impl->tileWorkers.clear();
     m_impl->idleWorkers.clear();
