@@ -1830,6 +1830,39 @@ void SwCanvas::TrimCaches() noexcept {
     m_impl->idleWorkers.clear();
 }
 
+bool SwCanvas::ReadPixelsRgba(
+    keel::u32 x,
+    keel::u32 y,
+    keel::u32 w,
+    keel::u32 h,
+    keel::MutArrayRef<keel::u32> outRgba
+) {
+    if (!m_impl || !m_impl->HasTarget() || w == 0u || h == 0u) return false;
+    if (x >= m_impl->width || y >= m_impl->height) return false;
+    const keel::u32 cw = keel::min(w, m_impl->width - x);
+    const keel::u32 ch = keel::min(h, m_impl->height - y);
+    const keel::usize needed = keel::as<keel::usize>(cw) * keel::as<keel::usize>(ch);
+    if (outRgba.size() < needed) return false;
+    if (m_impl->recording) m_impl->FlushDeferred(*this);
+    for (keel::u32 row = 0u; row < ch; ++row) {
+        const keel::u32* src = m_impl->target + keel::as<keel::usize>(y + row) * m_impl->stride + x;
+        keel::u32* dst = outRgba.data() + keel::as<keel::usize>(row) * cw;
+        for (keel::u32 col = 0u; col < cw; ++col) {
+            const keel::u32 px = src[col];
+            const keel::u32 a = (px >> 24u) & 0xFFu;
+            if (a == 255u || a == 0u) {
+                dst[col] = px;
+            } else {
+                const keel::u32 r = keel::min<keel::u32>(255u, ((px & 0xFFu) * 255u + (a >> 1u)) / a);
+                const keel::u32 g = keel::min<keel::u32>(255u, (((px >> 8u) & 0xFFu) * 255u + (a >> 1u)) / a);
+                const keel::u32 b = keel::min<keel::u32>(255u, (((px >> 16u) & 0xFFu) * 255u + (a >> 1u)) / a);
+                dst[col] = (a << 24u) | (b << 16u) | (g << 8u) | r;
+            }
+        }
+    }
+    return true;
+}
+
 keel::UniquePtr<ICanvas> CreateSwCanvas(bool loadDefaultFonts) {
     return keel::make_unique<SwCanvas>(loadDefaultFonts);
 }

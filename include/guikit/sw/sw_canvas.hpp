@@ -221,6 +221,13 @@ public:
     ) override;
 
     void TrimCaches() noexcept override;
+    [[nodiscard]] bool ReadPixelsRgba(
+        keel::u32 x,
+        keel::u32 y,
+        keel::u32 w,
+        keel::u32 h,
+        keel::MutArrayRef<keel::u32> outRgba
+    ) override;
 
     using ParallelTileFn = void(*)(
         keel::u32 tileCount,
