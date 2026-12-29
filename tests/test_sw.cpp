@@ -631,7 +631,7 @@ void TestScaledCachedLayerAndSparseSmp() {
                   "BakeCachedLayer succeeds for scaled layer test");
         }
         keel::u32 bw = 0u, bh = 0u;
-        Check(c.IsCachedLayerValidScaled(layerKey, 42u, &bw, &bh) && bw == 64u && bh == 48u,
+        Check(c.IsCachedLayerValidScaled(layerKey, 42u, bw, bh) && bw == 64u && bh == 48u,
               "IsCachedLayerValidScaled reports baked dimensions");
         Check(c.DrawCachedLayerScaled(layerKey, 42u, Rect(16.0f, 16.0f, 96.0f, 72.0f), 1.75f),
               "DrawCachedLayerScaled succeeds within maxScaleRatio");

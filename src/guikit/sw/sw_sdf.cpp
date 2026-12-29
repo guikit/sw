@@ -395,7 +395,7 @@ void SwCanvas::DrawGradientRoundRect(
     const Gradient& fill,
     Color stroke,
     keel::f32 strokeWidth,
-    const Gradient* strokeGradient
+    keel::Optional<const Gradient&> strokeGradient
 ) {
     if (!m_impl || !m_impl->HasTarget() || rect.w <= 0.0f || rect.h <= 0.0f) return;
     if (m_impl->recording) {
@@ -406,7 +406,7 @@ void SwCanvas::DrawGradientRoundRect(
     const Rect pr = m_impl->ToPxRect(rect);
     const keel::f32 r = keel::clamp(radius * eff, 0.0f, keel::min(pr.w, pr.h) * 0.5f);
     const bool hasFill = fill.IsValid();
-    const bool hasStrokeGrad = (strokeGradient != nullptr && strokeGradient->IsValid());
+    const bool hasStrokeGrad = (strokeGradient.has_value() && strokeGradient->IsValid());
     const bool hasStroke = (strokeWidth > 0.0f) && (hasStrokeGrad || stroke.a > 0u);
     const keel::f32 sw = hasStroke ? (strokeWidth * eff) : 0.0f;
     if (!hasFill && !hasStroke) return;

@@ -326,7 +326,7 @@ void ReplayTileCommands(
                 if (const auto* gp = static_cast<const DrawGradientPayload*>(cmd.payload)) {
                     target.DrawGradientRoundRect(
                         cmd.rect, cmd.p0, gp->fill, cmd.strokeColor, cmd.p1,
-                        gp->hasStrokeGradient ? &gp->strokeGradient : nullptr
+                        gp->hasStrokeGradient ? keel::Optional<const Gradient&>(gp->strokeGradient) : keel::kNullOpt
                     );
                 }
                 break;
@@ -934,8 +934,8 @@ bool SwCanvas::IsCachedLayerValid(
 bool SwCanvas::IsCachedLayerValidScaled(
     keel::u64 layerKey,
     keel::u64 stateHash,
-    keel::u32* outBakedPxW,
-    keel::u32* outBakedPxH
+    keel::ValueSink<keel::u32> outBakedPxW,
+    keel::ValueSink<keel::u32> outBakedPxH
 ) const noexcept {
     if (!m_impl) return false;
     const Impl* cache = m_impl->CacheOwner();
@@ -943,8 +943,8 @@ bool SwCanvas::IsCachedLayerValidScaled(
     for (keel::usize i = 0u; i < cache->layerCache.size(); ++i) {
         const auto& e = cache->layerCache[i];
         if (e.layerKey == layerKey && e.stateHash == stateHash && !e.pixels.empty()) {
-            if (outBakedPxW) *outBakedPxW = e.widthPx;
-            if (outBakedPxH) *outBakedPxH = e.heightPx;
+            outBakedPxW.set(e.widthPx);
+            outBakedPxH.set(e.heightPx);
             return true;
         }
     }
@@ -1001,7 +1001,7 @@ bool SwCanvas::DrawCachedLayerScaled(
     if (m_impl->recording) {
         keel::u32 bw = 0u;
         keel::u32 bh = 0u;
-        if (!IsCachedLayerValidScaled(layerKey, stateHash, &bw, &bh) || bw == 0u || bh == 0u) {
+        if (!IsCachedLayerValidScaled(layerKey, stateHash, bw, bh) || bw == 0u || bh == 0u) {
             return false;
         }
         const Rect rawPx = m_impl->ToPxRect(destRect);
